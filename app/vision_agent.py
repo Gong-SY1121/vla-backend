@@ -35,7 +35,7 @@ SYSTEM_PROMPT = (
     "上面只是格式示意，数字是随便写的，你必须根据图片里物体的实际位置重新判断，不要照抄。"
 )
 
-
+# ---------- 图片加载 ----------
 def _load_image(image_path):
     """把三种输入（网址 / base64 data URL / 本地路径）统一读成 RGB 的 PIL 图片。"""
     if image_path.startswith("http"):
@@ -48,13 +48,13 @@ def _load_image(image_path):
         return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
     return Image.open(image_path).convert("RGB")
 
-
+# ---------- 图片编码 ----------
 def _image_data_uri(image):
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
-
+# ---------- 模型加载 ----------
 class VisionAgent:
 
     def __init__(self, model_path=None, backend=None):
