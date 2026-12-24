@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 环境与 IDE
+venv/
+.idea/
+
+# 运行时数据与密钥
+logs/
+data/
+outputs/
+.env
+dump.rdb
+*.rdb
+*.log
+
+# 其它
+StudyNote/

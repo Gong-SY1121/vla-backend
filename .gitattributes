@@ -1,0 +1,16 @@
+# 统一换行符：仓库内文本一律以 LF 存储，避免 WSL/Linux 下脚本带上 \r 报错
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.xml text eol=lf
+*.csv text eol=lf
+*.example text eol=lf
+
+# 仿真模型与图片按二进制处理，不做任何换行转换
+*.obj binary
+*.stl binary
+*.png binary
+*.jpg binary
