@@ -400,14 +400,14 @@ def main():
                     print("   %-7s 没看到，用原来写死的位置" % color)
             CUBES.update(found)          # 用照片里认出来的位置，替换写死的坐标
 
-        # ---------- 再想一想：问大模型（CPU 上 20~40 秒；窗口这段时间一直开着）----------
+        # ---------- 再想一想：问大模型（云端调用约几秒；窗口这段时间一直开着）----------
         try:
-            viewer.set_texts((None, None, "状态", "大脑正在思考（约 20~40 秒）…"))
+            viewer.set_texts((None, None, "状态", "大脑正在思考…"))
             viewer.sync()
         except Exception:
             pass
         set_status(state="running", stage="等大脑出任务表", progress=0.0,
-                   message="窗口已打开，大脑正在思考（CPU 推理约 20~40 秒）…")
+                   message="窗口已打开，大脑正在思考（云端模型调用中）…")
         tasks, source = brain.think(instruction, found, photo, Xw, Yw)
 
         if tasks:

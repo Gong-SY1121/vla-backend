@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from celery.result import AsyncResult
 from app.celery_app import app as celery_app   # 只 import 配置，安全
-from app.tasks import async_vision_qa          # 只 import 任务函数，安全（不加载模型）
+from app.tasks import async_vision_qa          # 只 import 任务函数，安全（不会发起推理）
 from app.sim_router import router as sim_router   # MuJoCo 仿真的三个接口
 import uvicorn
 

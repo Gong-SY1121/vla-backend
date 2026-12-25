@@ -7,14 +7,12 @@
     3. 我们负责"算数"：把模型的决定换算成桌面上的真实坐标 (x, y)，
        再检查落点有没有压到方块、在不在桌面上（模型说的不一定靠谱，必须校验）
 
-大模型有两条路，谁先配好就用谁，都没配就退回"规则版"：
-    A. 云端百炼 API（最快）：设环境变量 DASHSCOPE_API_KEY=sk-xxxx
-    B. 本地 Qwen3-VL-2B（不花钱、断网可用）：用你原工程那份权重
-       ~/wrc/models/qwen3-vl-2b-awq-4bit（也可以用 LOCAL_VLM_PATH 指别的目录）
-       它和 vision_agent.py 用的是同一份权重，不需要 Key。
-    C. 规则版（兜底）：从指令里找颜色词、方位词（左边/右边/旁边），再自己算位置。
+大模型有两条路，配了 Key 就先用云端，没配就退回"规则版"：
+    A. 云端 DeepSeek（默认）：设环境变量 DEEPSEEK_API_KEY=sk-xxxx
+       复用板块 A 的云端视觉模型（同一个 Key / 同一个 OpenAI 兼容接口）。
+    B. 规则版（兜底）：从指令里找颜色词、方位词（左边/右边/旁边），再自己算位置。
 
-想强制用哪条，设环境变量 SIM_BRAIN=cloud / local / rule；默认 auto（按 A→B→C 顺序）。
+想强制用哪条，设环境变量 SIM_BRAIN=cloud / rule；默认 auto（按 A→B 顺序）。
 
 怎么用（在 sim 目录下）：
     python -u brain.py "把紫色方块放到黄色方块左边"     # 单独试一次大脑，看它怎么决定
@@ -33,7 +31,7 @@ import mujoco                 # look 已经 import 过 mujoco，这里再写一�
 # ---------- 送给模型的"题目" ----------
 # 注意：模型只做"选择"，不做算术。所以除了像素落点，还允许它用
 # {"pick":"purple","side":"left","ref":"yellow"} 这种"放到黄色左边"的写法，
-# 距离由我们算（模型不会算，2B 这种小模型更算不准）。
+# 距离由我们算（模型不会算，小模型更算不准）。
 PROMPT = """你是一台机械臂的大脑。下面这张图是从正上方拍的桌面照片，大小 %d×%d 像素。
 像素坐标 (u, v)：u 往右增大，v 往下增大，左上角是 (0,0)。
 
@@ -116,25 +114,13 @@ def see(model, data):
 
 # ================= 2. 问模型 =================
 def _api_config():
-    """从环境变量里读"接口地址 / Key / 模型名"。没配 Key 就返回 None。
-    支持的 Key 变量（按优先级）：DASHSCOPE_API_KEY（阿里百炼）、DEEPSEEK_API_KEY（DeepSeek）、VLM_API_KEY（通用）。
-    VLM_BASE_URL / VLM_MODEL 不填时按 Key 自动选默认值：DeepSeek → deepseek-flash，百炼 → qwen3-vl-plus。"""
-    key = (os.environ.get("DASHSCOPE_API_KEY")
-           or os.environ.get("DEEPSEEK_API_KEY")
-           or os.environ.get("VLM_API_KEY"))
+    key = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("VLM_API_KEY")
     if not key:
         return None
-    if os.environ.get("VLM_BASE_URL"):
-        base = os.environ["VLM_BASE_URL"]
-    elif os.environ.get("DASHSCOPE_API_KEY"):
-        base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    else:                                 # 只配了 DEEPSEEK_API_KEY（或给了通用 Key）→ 走 DeepSeek
-        base = "https://api.deepseek.com"
-    if os.environ.get("VLM_MODEL"):
-        model = os.environ["VLM_MODEL"]
-    else:
-        model = "deepseek-flash" if "deepseek" in base else "qwen3-vl-plus"
+    base = os.environ.get("VLM_BASE_URL", "https://api.deepseek.com")
+    model = os.environ.get("VLM_MODEL", "deepseek-flash")
     return key, base.rstrip("/"), model
+
 
 
 def _image_data_uri(img):
@@ -173,8 +159,6 @@ def _ask_vlm(img, prompt, timeout=90):
         "temperature": 0.1,                   # 温度低一点，答案更稳、少胡说
         "max_tokens": 1024,
     }
-    if "dashscope" in base:
-        body["enable_thinking"] = False       # 关掉"深度思考"，只要结论，省时间
     if "deepseek" in base:
         body["thinking"] = {"type": "disabled"}   # DeepSeek 默认开思考模式，关掉它更快更省
     code, text = _post_json(base + "/chat/completions",
@@ -185,53 +169,6 @@ def _ask_vlm(img, prompt, timeout=90):
         raise RuntimeError("HTTP %d: %s" % (code, text[:300]))
     msg = json.loads(text)["choices"][0]["message"]
     return msg.get("content") or ""        # 有的模型思考模式下 content 可能为空
-
-
-# ---------- 本地大模型（和 vision_agent.py 同一份权重，不用 Key） ----------
-LOCAL_MODEL = os.environ.get(
-    "LOCAL_VLM_PATH",
-    os.path.expanduser("~/wrc/models/qwen3-vl-2b-awq-4bit"),
-)
-_local_model = None            # 只加载一次，之后一直复用（放显存里）
-
-
-def _load_local_model():
-    """第一次用到时把本地 Qwen3-VL-2B 加载进显存，之后复用同一个。"""
-    global _local_model
-    if _local_model is not None:
-        return _local_model
-    if not os.path.isdir(LOCAL_MODEL):
-        raise FileNotFoundError("本地模型目录不存在：%s" % LOCAL_MODEL)
-    import torch
-    from transformers import AutoProcessor, AutoModelForImageTextToText
-    print("   正在加载本地视觉模型 %s（第一次约 10~30 秒）…" % LOCAL_MODEL)
-    proc = AutoProcessor.from_pretrained(LOCAL_MODEL)
-    model = AutoModelForImageTextToText.from_pretrained(
-        LOCAL_MODEL, torch_dtype=torch.float16, device_map="auto"
-    )
-    _local_model = (proc, model)
-    print("   本地模型加载完成")
-    return _local_model
-
-
-def _ask_local(img, prompt, max_new_tokens=256):
-    """把（照片 + 题目）交给本地 Qwen3-VL，返回模型说的一段文字。
-    和 _ask_vlm 的区别只是：不走网络、不花钱，改用自己显卡上的权重。"""
-    import torch
-    proc, model = _load_local_model()
-    pil = Image.fromarray(img).convert("RGB")
-    messages = [
-        {"role": "system", "content": "你是一个机械臂规划助手，只输出 JSON。"},
-        {"role": "user", "content": [
-            {"type": "image"},
-            {"type": "text", "text": prompt},
-        ]},
-    ]
-    text = proc.apply_chat_template(messages, add_generation_prompt=True)
-    inputs = proc(text=[text], images=[pil], return_tensors="pt").to(model.device)
-    with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-    return proc.batch_decode(out[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
 
 
 def _extract_plan(text):
@@ -469,7 +406,7 @@ def look_only(model, data):
 
 def think(instruction, found, img, Xw, Yw):
     """第 2 步：根据照片 + 指令出任务表 → 返回 (任务表, 方案来源)。
-    大模型慢（CPU 上 20~40 秒），所以单独拆出来：
+    云端大模型调用要几秒，所以单独拆出来：
     pick_live.py 可以先把 MuJoCo 窗口打开，再调这个，等模型时窗口已经看得见。"""
     if img is None:
         return [], "拍照失败"
@@ -477,13 +414,13 @@ def think(instruction, found, img, Xw, Yw):
         return [], "没认出方块"
 
     cfg = _api_config()
-    mode = os.environ.get("SIM_BRAIN", "auto").strip().lower()   # auto / cloud / local / rule
+    mode = os.environ.get("SIM_BRAIN", "auto").strip().lower()   # auto / cloud / rule
     prompt = PROMPT % (img.shape[1], img.shape[0],
                        "、".join(found.keys()), instruction)
     tasks = []
     source = ""
 
-    # ① 云端百炼（配了 Key 且没被强制成 rule/local）
+    # ① 云端 DeepSeek（配了 Key 且没被强制成 rule）
     if cfg and mode in ("auto", "cloud"):
         print("把照片交给云端视觉模型 %s，请它决定…" % cfg[2])
         try:
@@ -499,49 +436,6 @@ def think(instruction, found, img, Xw, Yw):
                 print("模型的回答里没有能用的 JSON")
         except Exception as exc:
             print("调用云端视觉模型失败：%s" % exc)
-
-    # ② 本地 Qwen3-VL-2B（没配 Key、或云端失败时用；不花钱、断网也能用）
-    # 网页启动的仿真默认带 SIM_NO_LOCAL_VLM=1：本地模型和 MuJoCo 窗口同进程时，
-    # WSL 会在加载权重途中断开整个会话，所以 auto 模式下直接走规则版兜底。
-    skip_local = os.environ.get("SIM_NO_LOCAL_VLM") == "1" and mode == "auto"
-    if skip_local and not tasks:
-        print("跳过本地视觉模型（网页启动仿真时不加载本地大模型，避免把 WSL 带崩），改用规则版")
-    if not tasks and mode in ("auto", "local") and not skip_local:
-        if os.path.isdir(LOCAL_MODEL):
-            print("把照片交给本地视觉模型 Qwen3-VL-2B，请它决定…")
-            try:
-                text = _ask_local(img, prompt)
-                print("模型回答：\n   %s" % text.strip().replace("\n", "\n   ")[:600])
-                plan = _extract_plan(text)
-                if plan == []:            # 空计划：多半是没看懂"放到左边"，换句直白的话再问
-                    print("   模型给了空计划，再直白问一遍…")
-                    tip = ("人的指令是「%s」。你只管挑出要搬的颜色，并说放到哪个颜色旁边，"
-                           "具体位置由程序算。只输出一个 JSON，例如 "
-                           "{\"plan\":[{\"pick\":\"purple\",\"side\":\"left\",\"ref\":\"yellow\"}]}。"
-                           % instruction)
-                    text = _ask_local(img, tip, max_new_tokens=160)
-                    print("模型回答（改问）：\n   %s"
-                          % text.strip().replace("\n", "\n   ")[:600])
-                    plan = _extract_plan(text)
-                if plan is None:
-                    # 2B 模型偶尔会先聊天再给 JSON：再提醒一遍，只要 JSON
-                    print("   回答里没抠出 JSON，再问一遍（只要 JSON）…")
-                    text = _ask_local(img, prompt + "\n\n只输出一个 JSON 对象，不要任何解释文字。",
-                                      max_new_tokens=160)
-                    print("模型回答（第二次）：\n   %s"
-                          % text.strip().replace("\n", "\n   ")[:600])
-                    plan = _extract_plan(text)
-                if plan is not None:
-                    print("按模型给的方案换算（这一步是我们在算）：")
-                    tasks = to_tasks(plan, found, Xw, Yw)
-                    if tasks:
-                        source = "本地视觉模型 qwen3-vl-2b"
-                else:
-                    print("模型的回答里没有能用的 JSON")
-            except Exception as exc:
-                print("调用本地视觉模型失败：%s" % exc)
-        elif mode == "local":
-            print("找不到本地模型目录 %s（可用 LOCAL_VLM_PATH 指定）" % LOCAL_MODEL)
 
     # ③ 规则版兜底：认颜色 + 认方位（左边/右边/旁边），自己算距离
     if not tasks:

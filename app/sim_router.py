@@ -82,21 +82,13 @@ def sim_run(req: SimRequest):
     env["SIM_STATUS_FILE"] = str(STATUS_FILE)  # 告诉 pick_live.py：把进度写进这个文件
     env["PYTHONUNBUFFERED"] = "1"              # 让打印及时写进 sim.log（不然要等进程结束才落盘）
     env["PYTHONFAULTHANDLER"] = "1"            # 万一 C 层段错误，Python 会把崩溃栈打到 stderr（sim.log）
-    # 关键：这台机器的 WSL 半虚拟化 GPU 驱动（dxg）不稳，子进程一用 CUDA 做模型推理，
-    # 会把整个 WSL 虚拟机带崩（所有终端一起消失，Windows 报 0xC00000FD）。
-    # 实测把 CUDA 屏蔽掉、让 Qwen3-VL 走 CPU 就完全稳，而且 2B 模型在 CPU 上也只要十几秒。
-    # 想改回 GPU 推理：启动 app.py 前 export SIM_USE_GPU=1
-    if os.environ.get("SIM_USE_GPU", "") != "1":
-        env["CUDA_VISIBLE_DEVICES"] = ""       # 空字符串 = 子进程看不到显卡 → device_map=auto 自动选 CPU
     # 网页触发也弹 MuJoCo 实时窗口（pick_live.py 里只有 SIM_SHOW_WINDOW=1 才会在带状态文件时弹窗）。
-    # 之前 WSL 崩溃的元凶其实是 GPU 推理（日志停在"Decompressing model"），窗口一直没问题；
-    # 现在模型走 CPU，窗口可以正常弹出来看动画。想改回纯后台无窗口：启动 app.py 前 export SIM_WINDOW=0
+    # 现在大脑走云端 DeepSeek，仿真子进程不加载本地模型、也不碰 GPU，窗口可以正常弹出来看动画。
+    # 想改回纯后台无窗口：启动 app/main 前 export SIM_WINDOW=0
     if os.environ.get("SIM_WINDOW", "1") != "0":
         env["SIM_SHOW_WINDOW"] = "1"
-    # 网页触发的仿真进程里不要加载本地 Qwen3-VL：会和 API Worker 里的那份抢资源，
-    # 实测在 WSL 上会在加载权重途中把整个 WSL 会话带崩（日志停在 Loading weights）。
-    # 想强制让仿真走本地模型：启动 app 前 export SIM_NO_LOCAL_VLM=0
-    env["SIM_NO_LOCAL_VLM"] = os.environ.get("SIM_NO_LOCAL_VLM", "1")
+    # 仿真子进程只走云端大脑或规则版兜底，不再加载任何本地模型
+    # （历史上在 WSL 里加载本地权重会把整个 WSL 会话带崩），所以这里不用再额外隔离 GPU。
     log_f = open(LOG_FILE, "wb")
     _proc = subprocess.Popen(
         ["bash", str(PICK_SH), req.instruction],

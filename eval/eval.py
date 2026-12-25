@@ -5,9 +5,9 @@ eval.py —— VLA 抓取系统的评测基线
 用途：每次改 prompt / 换模型 / 调参数后跑一遍，用数字判断是变好还是变坏。
 
 用法：
-    python eval.py                     # 正常评测（需要显卡，直接加载模型）
+    python eval.py                     # 正常评测（需 DEEPSEEK_API_KEY，走云端模型）
     python eval.py --repeat 3          # 每张图跑 3 次，额外给出稳定性
-    python eval.py --mock              # 不加载模型，用假坐标验证脚本本身
+    python eval.py --mock              # 不调用模型，用假坐标验证脚本本身
     python eval.py --limit 3           # 只测前 3 张，先试水
 
 目录约定：
@@ -21,7 +21,7 @@ labels.json 两种写法：
        {"image": "01_cone.jpg", "prompt": "找到圆锥", "bbox": [1250, 300, 1750, 980]}
     2) 图里没有目标 —— 不写 bbox，写 "expect": "none"
        {"image": "12_no_cup.jpg", "prompt": "找到杯子", "expect": "none"}
-       判定：模型只要给出坐标，就算幻觉（当前模型没有"拒绝"这个选项）
+       判定：模型只要给出坐标，就算幻觉（正确行为是输出 action=none）
 """
 
 import argparse
@@ -42,9 +42,6 @@ RESULTS = os.path.join(HERE, "results.csv")
 ROOT = os.path.dirname(HERE)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
-
-# 模型路径：优先读环境变量，和 tasks.py 的默认值保持一致
-MODEL_PATH = os.getenv("MODEL_PATH", os.path.expanduser("~/wrc/models/qwen3-vl-2b-awq-4bit"))
 
 #读取真值标注文件
 def load_labels(limit=None):
@@ -96,7 +93,7 @@ def mock_predict(bbox, rep):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mock", action="store_true", help="不加载模型，用假数据验证脚本")
+    ap.add_argument("--mock", action="store_true", help="不调用模型，用假数据验证脚本")
     ap.add_argument("--repeat", type=int, default=1, help="每张图重复几次，默认 1")
     ap.add_argument("--limit", type=int, default=None, help="只测前 N 张")
     args = ap.parse_args()
@@ -106,15 +103,14 @@ def main():
         print("labels.json 里没有样本")
         sys.exit(1)
 
+
     agent = None
     if not args.mock:
         from app.vision_agent import VisionAgent
         from app import config
-        if config.VLM_BACKEND == "cloud":
-            print(f"使用云端视觉模型：{config.VLM_MODEL}（{config.VLM_BASE_URL}）")
-        else:
-            print(f"加载本地模型：{MODEL_PATH}")
-        agent = VisionAgent(MODEL_PATH)
+        print(f"使用云端视觉模型：{config.VLM_MODEL}（{config.VLM_BASE_URL}）")
+        agent = VisionAgent()
+
 
     print(f"\n开始评测：{len(items)} 张图 × {args.repeat} 次\n" + "-" * 66)
 

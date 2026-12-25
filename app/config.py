@@ -4,12 +4,12 @@
 其余文件一律 `from app.config import XXX`，不再各自写死路径和端口。
 
 改配置的三种方式（优先级从高到低）：
-  1. 环境变量：MODEL_PATH=/xxx/yyy python app.py
+  1. 环境变量：DEEPSEEK_API_KEY=sk-xxx python -m app.main
   2. 直接改本文件里的默认值
   3. 什么都不做，用默认值
 
 为什么值得单独一个文件：
-  以前 MODEL_PATH 在 tasks.py、eval.py 各写了一遍，
+  以前端口、Redis 地址散写在 celery_app.py、app.py、frontend.py 里，
   REDIS_URL 写在 celery_app.py，端口写在 app.py 和 frontend.py。
   换台机器要改五个地方，漏一个就跑不起来，而且报错往往看不懂。
 """
@@ -50,39 +50,13 @@ def _load_dotenv(path):
 
 _load_dotenv(_ROOT / ".env")
 
-# ---------- 模型 ----------
-# 本地权重目录（首次运行前必须先下好，见 README 第 4 节）
-MODEL_PATH = os.getenv(
-    "MODEL_PATH",
-    os.path.expanduser("~/wrc/models/qwen3-vl-2b-awq-4bit"),
-)
-
-# 单次推理最多生成多少个 token。
-# 64 够用：正常输出就是一小段 JSON。设太大既慢又容易把显存撑爆。
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "64"))
-
-# ---------- 板块A 用哪个大脑：cloud（云端 DeepSeek/百炼）还是 local（本地 Qwen3-VL-2B）----------
-# auto：配了 Key 就用云端，否则用本地。想固定：在 .env 里写 VLM_BACKEND=cloud 或 local
-VLM_BACKEND = os.getenv("VLM_BACKEND", "auto").strip().lower()
-if VLM_BACKEND not in ("cloud", "local"):
-    VLM_BACKEND = "cloud" if (os.getenv("DASHSCOPE_API_KEY")
-                              or os.getenv("DEEPSEEK_API_KEY")
-                              or os.getenv("VLM_API_KEY")) else "local"
-
-# 云端配置（和 sim/brain.py 保持同一套变量名，避免两处各写一套）
-VLM_API_KEY = (os.getenv("DASHSCOPE_API_KEY")
-               or os.getenv("DEEPSEEK_API_KEY")
-               or os.getenv("VLM_API_KEY", ""))
-if os.getenv("VLM_BASE_URL"):
-    VLM_BASE_URL = os.environ["VLM_BASE_URL"]
-elif os.getenv("DASHSCOPE_API_KEY"):
-    VLM_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-else:
-    VLM_BASE_URL = "https://api.deepseek.com"
-VLM_MODEL = os.getenv("VLM_MODEL",
-                      "deepseek-flash" if "deepseek" in VLM_BASE_URL else "qwen3-vl-plus")
+# ---------- 板块A 大脑：只用云端 DeepSeek ----------
+VLM_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+VLM_BASE_URL = os.getenv("VLM_BASE_URL", "https://api.deepseek.com")
+VLM_MODEL = os.getenv("VLM_MODEL", "deepseek-flash")
 VLM_TIMEOUT = int(os.getenv("VLM_TIMEOUT", "60"))
 VLM_MAX_TOKENS = int(os.getenv("VLM_MAX_TOKENS", "128"))
+
 
 # ---------- Redis（Celery 的消息队列 + 结果存储）----------
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")

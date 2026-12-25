@@ -6,7 +6,7 @@
 #
 # 它做四件事，顺序不能乱：
 #   1. Redis      队列和结果存储，必须先起来
-#   2. Celery     Worker，启动时要加载模型（约 30 秒），别急着点页面
+#   2. Celery     Worker，启动时连接 Redis / 加载配置（云端模式几秒就绪）
 #   3. FastAPI    接口服务，接收前端提交的任务
 #   4. Gradio     网页界面，最后才起，因为前面三个都要能连上
 
@@ -15,7 +15,7 @@ set -u
 # 切到项目根目录（本脚本现在在 scripts/ 下）
 cd "$(dirname "$0")/.."
 
-# 如果项目根有 .env，先加载（Key、模型路径等）
+# 如果项目根有 .env，先加载（DeepSeek Key、端口等）
 # tr -d '\r'：防止 .env 被 Windows 编辑器存成 CRLF，值末尾多出 \r 导致 host/Key 解析失败
 if [ -f ".env" ]; then
     set -a
@@ -50,9 +50,9 @@ else
 fi
 
 # ---------- 2. Celery Worker ----------
-# --pool=solo 是硬要求：GPU 场景不能用默认的 prefork，
-# 因为 fork 会破坏 CUDA 上下文（报 "Cannot re-initialize CUDA in forked subprocess"）。
-echo "[2/4] 启动 Celery Worker（正在加载模型，约 30 秒）..."
+# 板块 A 现在只走云端 DeepSeek，不再在 Worker 里加载本地模型；
+# 保留 --pool=solo：单进程简单稳定，不会因为 fork 踩到 CUDA 上下文的坑（以后接回本地模型也不用改）。
+echo "[2/4] 启动 Celery Worker（云端模式，几秒就绪）..."
 celery -A app.celery_app worker --pool=solo -l info > "$LOG_DIR/worker.log" 2>&1 &
 
 # ---------- 3. FastAPI ----------

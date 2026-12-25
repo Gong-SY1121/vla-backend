@@ -12,10 +12,8 @@ if ROOT not in sys.path:
 
 from app.vision_agent import VisionAgent
 
-MODEL_PATH = os.getenv("MODEL_PATH", os.path.expanduser("~/wrc/models/qwen3-vl-2b-awq-4bit"))
-
-print("正在加载模型...")
-agent = VisionAgent(MODEL_PATH)
+print("正在初始化云端视觉模型...")
+agent = VisionAgent()
 
 # 随便找一张图（用你之前测试成功的本地图或者网图）
 image_url = "https://images.unsplash.com/photo-1514888286974-6c03e2ca1dba?q=80&w=600&auto=format&fit=crop"

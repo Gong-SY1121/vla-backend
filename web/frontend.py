@@ -130,7 +130,7 @@ def run_sim(instruction):
         yield "⚠️ " + d.get("message", "启动失败")
         return
 
-    for _ in range(320):                      # 最多等 160 秒（CPU 推理会比 GPU 慢些）
+    for _ in range(320):                      # 最多等 160 秒（给云端调用留足余量）
         try:
             s = requests.get(f"{API_BASE}/api/sim/status", timeout=5).json().get("data", {})
         except Exception as e:
