@@ -9,6 +9,7 @@ eval.py —— VLA 抓取系统的评测基线
     python eval.py --repeat 3          # 每张图跑 3 次，额外给出稳定性
     python eval.py --mock              # 不调用模型，用假坐标验证脚本本身
     python eval.py --limit 3           # 只测前 3 张，先试水
+    python eval.py --out results_cloud_v1.csv   # 另存一份，不覆盖 results.csv
 
 目录约定：
     eval/
@@ -96,7 +97,10 @@ def main():
     ap.add_argument("--mock", action="store_true", help="不调用模型，用假数据验证脚本")
     ap.add_argument("--repeat", type=int, default=1, help="每张图重复几次，默认 1")
     ap.add_argument("--limit", type=int, default=None, help="只测前 N 张")
+    ap.add_argument("--out", default=RESULTS, help="明细 CSV 输出路径，默认 eval/results.csv")
     args = ap.parse_args()
+    if args.repeat < 1:
+        ap.error("--repeat 必须 >= 1")
 
     items = load_labels(args.limit)
     if not items:
@@ -197,15 +201,10 @@ def main():
         n = len(target_rows)
         hits = sum(r["hit"] for r in target_rows)
         dists = [r["dist_px"] for r in target_rows if r["dist_px"] != ""]
-
-        if target_rows:
-            n = len(target_rows)
-            hits = sum(r["hit"] for r in target_rows)
-            dists = [r["dist_px"] for r in target_rows if r["dist_px"] != ""]
-            refused = sum(1 for r in target_rows if r["status"] == "none")      # ← 加这行
+        refused = sum(1 for r in target_rows if r["status"] == "none")
         print(f"有目标样本   {n} 条")
-        print(f"  误拒       {refused}/{n} = {refused / n * 100:5.1f}%   （图里有目标，模型却说没有）")   # ← 加这行
-        print(f"  框内命中   {hits}/{n} = ...")     # ↓ 原有的不动
+        print(f"  误拒       {refused}/{n} = {refused / n * 100:5.1f}%   （图里有目标，模型却说没有）")
+        print(f"  框内命中   {hits}/{n} = {hits / n * 100:5.1f}%")
 
         if dists:
             exact = sum(1 for d in dists if d < 100)
@@ -257,11 +256,13 @@ def main():
         print(f"抖动大的图：{unstable} 张（σ > 20px）。有抖动说明采样没关或模型在猜。")
 
     # ---------- 落盘 ----------
-    with open(RESULTS, "w", encoding="utf-8-sig", newline="") as f:
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
-    print(f"\n明细已写入 {RESULTS}")
+    print(f"\n明细已写入 {out_path}")
 
 
 if __name__ == "__main__":
