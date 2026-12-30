@@ -96,20 +96,21 @@ SIDE_DIR = {
 
 # ================= 1. 看 =================
 def see(model, data):
-    """拍一张俯视照片，返回 (认出的方块坐标, 照片, 像素→x 表, 像素→y 表)。
+    """拍一张俯视照片并认出方块，返回 (认出的方块坐标, 照片, 像素→x 表, 像素→y 表)。
 
-    和 look.look_cubes 做的一样，只是多把 Xw/Yw 两张表留下来——
-    后面要把模型给的像素坐标换算成真实坐标，就靠这两张表。
+    方块坐标来自 look.py 的 3D 识别（深度反投影，带真实高度 z）；
+    Xw/Yw 是「每个像素打到桌面 z=0 平面的坐标」，只用来把模型给的像素落点
+    换算成桌面坐标（平面场合，不需要深度）。
     """
     q = data.qpos[:7].copy()                 # 记下手现在的位置
     data.qpos[:7] = look.LOOK_POSE           # 把手转到身后，别挡镜头
     mujoco.mj_forward(model, data)
-    img, cam_args = look.shoot(model, data)  # 拍
+    frame = look.shoot(model, data)          # 拍 RGB + 深度
     data.qpos[:7] = q                        # 手放回去
     mujoco.mj_forward(model, data)
-    Xw, Yw = look.pixel_to_table(model, cam_args)
-    found = look.detect(img, Xw, Yw)
-    return found, img, Xw, Yw
+    found = look.detect(frame["rgb"], frame["depth"], frame["cam"])
+    Xw, Yw = frame["cam"].plane_grid(0.0)    # 桌面顶面 z=0
+    return found, frame["rgb"], Xw, Yw
 
 
 # ================= 2. 问模型 =================
@@ -290,6 +291,9 @@ def to_tasks(plan, found, Xw, Yw):
                 print("   跳过 %s：落点格式不对 %r" % (color, place))
                 continue
             want = (float(Xw[v, u]), float(Yw[v, u]))
+            if not (np.isfinite(want[0]) and np.isfinite(want[1])):
+                print("   跳过 %s：落点像素[%d,%d] 不在桌面上" % (color, u, v))
+                continue
             where = "（像素[%d,%d]）" % (u, v)
         else:
             where = "（任意空位）"
