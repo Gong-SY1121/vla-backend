@@ -143,7 +143,7 @@ flowchart LR
 ```
 vla-backend/
 ├── README.md
-├── requirements-core.txt      手写的核心依赖（够跑服务 + 仿真 + 测试）
+├── requirements-core.txt      手写的核心依赖（够跑服务）
 ├── requirements.txt           本次验证环境的完整 pip freeze 快照（含历史依赖）
 ├── .env.example               运行时配置模板（复制成 .env 用，.env 不进 git）
 ├── .gitattributes             统一 LF，避免 .sh 在 WSL 下带 \r
@@ -171,7 +171,7 @@ vla-backend/
 │   ├── label_tool.py          标注工具（Gradio :7861）
 │   ├── labels.json            真值（每张图的框，或 "expect": "none"）
 │   ├── images/                测试图 12 张
-│   └── results*.csv           历史基线明细（results_cloud_v1.csv 为云端基线，results.csv 为最近一次评测输出）
+│   └── results*.csv           历史基线明细（results.csv 为最近一次评测输出）
 ├── tests/
 │   └── test_vision_agent.py   单次调用 VisionAgent 的小脚本
 ├── outputs/                   运行生成物（look.png 等，已忽略）
@@ -192,7 +192,7 @@ vla-backend/
 | 板块 A | 无需 GPU，**只要有 `DEEPSEEK_API_KEY`**（不 import torch） |
 | 板块 B · 仿真 | 需要 `mujoco`（`pip install mujoco`），WSL 下用 Mesa EGL 离屏渲染 |
 
-依赖说明：`requirements-core.txt` 是核心依赖（fastapi、celery、redis、gradio、matplotlib、pillow、numpy、requests、mujoco、pytest）；`requirements.txt` 是历史环境的完整快照，换机器建议按自己的环境重新 `pip freeze`。
+依赖说明：`requirements-core.txt` 是核心依赖（fastapi、celery、redis、gradio、matplotlib、pillow、numpy、requests 等）；`requirements.txt` 是历史环境的完整快照，换机器建议按自己的环境重新 `pip freeze`。
 
 ### 4.2 配置 `.env`
 
