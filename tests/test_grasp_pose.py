@@ -19,52 +19,67 @@ if SIM not in sys.path:
 import grasp_pose as gp   # noqa: E402
 
 
-def _square_top(center, yaw, half=0.022, n=40, jitter=0.0):
-    """造一个有明显主方向的顶面点云：沿方块某条边的方向（局部 a 轴）拉一条直线，
-    垂直方向（b 轴）为零，从而点云协方差主特征值远大于次特征值 → yaw 可靠。"""
-    a = np.linspace(-half, half, n)          # 沿边方向：跨整个边长
-    b = np.zeros(n)                          # 垂直方向：严格贴在边上（一条直线）
+def _square_top(center, yaw, half=0.022, n=2000):
+    """造一个和真实俯视相机看到的顶面点云一样的点集：
+    44mm×44mm 正方形**均匀填充**（像素→面积均匀），再整体转 yaw、平移到 center。
+    （之前用「一条直线」的假点云，PCA 能过，但真实均匀方形点云 PCA 会失效。）"""
+    rng = np.random.default_rng(0)
+    a = rng.uniform(-half, half, n)
+    b = rng.uniform(-half, half, n)
     c, s = math.cos(yaw), math.sin(yaw)
     x = center[0] + c * a - s * b
     y = center[1] + s * a + c * b
-    if jitter:
-        x += rng.normal(0, jitter, n)
-        y += rng.normal(0, jitter, n)
     return np.stack([x, y], axis=1)
 
 
 def test_yaw_axis_aligned():
     # 边与世界 x 轴对齐 → yaw ≈ 0
-    pts = _square_top((0.40, 0.00), 0.0)
-    yaw, rel = gp.yaw_from_points(pts)
+    yaw, rel = gp.yaw_from_points(_square_top((0.40, 0.00), 0.0))
     assert rel
-    assert abs(yaw) < 1e-6
+    assert abs(yaw) < math.radians(1.0), math.degrees(yaw)
+
+
+def test_yaw_15deg():
+    yaw, rel = gp.yaw_from_points(_square_top((0.37, 0.18), math.radians(15)))
+    assert rel
+    assert abs(yaw - math.radians(15)) < math.radians(1.0), math.degrees(yaw)
+
+
+def test_yaw_30deg():
+    yaw, rel = gp.yaw_from_points(_square_top((0.30, -0.10), math.radians(30)))
+    assert rel
+    assert abs(yaw - math.radians(30)) < math.radians(1.0), math.degrees(yaw)
 
 
 def test_yaw_45deg():
-    # 转了 45° → yaw ≈ π/4
-    pts = _square_top((0.37, 0.18), math.pi / 4)
-    yaw, rel = gp.yaw_from_points(pts)
+    # 转了 45° → 归一化后是 +45° 或 -45°（两者等价）
+    yaw, rel = gp.yaw_from_points(_square_top((0.37, 0.18), math.pi / 4))
     assert rel
-    assert abs(yaw - math.pi / 4) < 1e-6
+    assert abs(abs(yaw) - math.pi / 4) < math.radians(1.5), math.degrees(yaw)
 
 
 def test_yaw_90deg_equiv():
-    # 90° 旋转等价（正方形对称）：yaw 90° 与 0° 归一化后一致
-    pts0 = _square_top((0.3, 0.0), 0.0)
-    pts90 = _square_top((0.3, 0.0), math.pi / 2)
-    y0, _ = gp.yaw_from_points(pts0)
-    y90, _ = gp.yaw_from_points(pts90)
-    assert abs(((y0 - y90 + math.pi / 2) % math.pi) - math.pi / 2) < 1e-6 or \
-        abs(y0 - y90) < 1e-6
+    # 正方形 90° 旋转对称：yaw 90° 与 0° 估出来应一致
+    y0, _ = gp.yaw_from_points(_square_top((0.3, 0.0), 0.0))
+    y90, _ = gp.yaw_from_points(_square_top((0.3, 0.0), math.pi / 2))
+    assert abs(y0 - y90) < math.radians(1.5)
 
 
 def test_yaw_normalized_to_halfpi():
     # 任何角度估计出来都落在 (-45°, 45°]
-    for deg in (0, 15, 80, 120, 175, 200):
-        pts = _square_top((0.3, 0.0), math.radians(deg))
-        yaw, _ = gp.yaw_from_points(pts)
-        assert -math.pi / 4 - 1e-6 <= yaw <= math.pi / 4 + 1e-6
+    for deg in (0, 15, 40, 75, 120, 175, 200):
+        yaw, _ = gp.yaw_from_points(_square_top((0.3, 0.0), math.radians(deg)))
+        assert -math.pi / 4 - 1e-6 <= yaw <= math.pi / 4 + 1e-6, deg
+
+
+def test_yaw_unreliable_on_circle():
+    # 圆形点云没有「边」→ 任何角度外接矩形面积都一样 → 必须判不可靠
+    rng = np.random.default_rng(0)
+    t = rng.uniform(0, 2 * math.pi, 500)
+    r = 0.022 * np.sqrt(rng.uniform(0, 1, 500))      # 圆盘内均匀
+    pts = np.stack([r * np.cos(t), r * np.sin(t)], axis=1)
+    _, rel = gp.yaw_from_points(pts)
+    assert rel is False
 
 
 def test_yaw_unreliable_when_too_few_points():
@@ -90,7 +105,7 @@ def test_grasp_orientation_orthonormal_and_down():
 
 def test_grasp_pose_position_and_lift():
     center = np.array([0.40, 0.0, 0.082])
-    pos, R = gp.grasp_pose(center, 0.0)
+    pos, _ = gp.grasp_pose(center, 0.0)
     assert np.allclose(pos, center, atol=1e-12)
     pos_lift, _ = gp.grasp_pose(center, 0.0, dz_lift=0.05)
     assert np.allclose(pos_lift, center + [0, 0, 0.05], atol=1e-12)
@@ -100,21 +115,32 @@ def test_approach_above():
     center = np.array([0.37, 0.18, 0.082])
     pos, R = gp.approach(center, 0.0)
     assert np.allclose(pos, center + [0, 0, gp.APPROACH_H], atol=1e-12)
-    # 姿态应该和抓取姿态一致（只是位置抬高）
     _, Rg = gp.grasp_pose(center, 0.0)
     assert np.allclose(R, Rg, atol=1e-12)
 
 
 def test_from_detection():
-    pts = _square_top((0.40, 0.0), 0.0)
-    # 把 (x,y) 拉伸成 (N,3) 顶面点云，z 顶面高度 0.044（方块半高 0.022 → 中心 z=0.022）
-    top_pts = np.column_stack([pts, np.full(pts.shape[0], 0.044)])
+    # 真实点云形状（均匀正方形）→ yaw≈0，姿态指尖朝下
+    pts2 = _square_top((0.40, 0.0), 0.0)
+    top_pts = np.column_stack([pts2, np.full(pts2.shape[0], 0.044)])
     d = {"center": np.array([0.40, 0.0, 0.022]), "pts": top_pts}
     pos, R, yaw, rel = gp.from_detection(d)
     assert rel
-    assert abs(yaw) < 1e-6
+    assert abs(yaw) < math.radians(1.0), math.degrees(yaw)
     assert np.allclose(pos, [0.40, 0.0, 0.022], atol=1e-12)
     assert np.allclose(R[:, 2], [0, 0, -1], atol=1e-9)
+
+
+def test_from_detection_rotated():
+    # 方块转了 30°：位姿的「两指开合方向」（R 的第 0 列）应跟着转到 30°
+    yaw_true = math.radians(30)
+    pts2 = _square_top((0.40, 0.0), yaw_true)
+    top_pts = np.column_stack([pts2, np.full(pts2.shape[0], 0.044)])
+    d = {"center": np.array([0.40, 0.0, 0.022]), "pts": top_pts}
+    _, R, yaw, rel = gp.from_detection(d)
+    assert rel
+    assert abs(yaw - yaw_true) < math.radians(1.0), math.degrees(yaw)
+    assert np.allclose(R[:2, 0], [math.cos(yaw_true), math.sin(yaw_true)], atol=0.02)
 
 
 def _main():

@@ -343,14 +343,19 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 
 从「能看见 3D」到「能据此去抓 3D 里的东西」。`grasp_pose.py` 从 `look.detect_verbose` 给出的顶面点云里再算两件事：
 
-- **yaw（水平主朝向角）**：把顶面点云投影到水平面，做协方差矩阵的主成分分析，最大特征值的方向就是方块一条边的方向；方块是正方形、90° 旋转对称，角度归一化到 (−45°, 45°]。当点云接近圆形/杂乱（主、次特征值比 <1.5）时判 `reliable=False`，yaw 退化为 0。
+- **yaw（水平朝向角）**：用**最小外接矩形**——在 [0°, 90°) 扫方向角 θ，把顶面点云转到以 θ 为轴的坐标里算轴对齐外接矩形面积，面积最小时的 θ 就是方块一条边的方向；正方形 90° 对称，角度归一化到 (−45°, 45°]。可靠性看面积比（最小/最大）：正方形 ≈ 0.5（<0.85 判可靠），圆形 ≈ 1（不可靠 → yaw 退回 0）。
+  踩过的坑：最早用 PCA 主成分方向估 yaw——**真实顶面点云是均匀填充的 44×44mm 正方形，协方差矩阵各向同性（两个特征值相等）**，PCA 主方向完全由噪声决定（实测 0/15/30/45° 全估错）；换成最小外接矩形后 4 组全对（误差 <1°）。
 - **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 1 列两指开合方向沿 yaw，第 2 列正交补。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
 
-`pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」，`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪不再永远垂直向下，会跟着方块的朝向转；预抓 / 抬升保持同一姿态、只沿世界 +z 抬高。
+`pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」（抓取点仍是物体中心 + 8mm，与旧版一致），`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪的指尖仍朝下，但**两指开合方向会跟着方块朝向转**；预抓 / 抬升保持同一姿态、只沿世界 +z 抬高。
+
+**默认场景里看不出差别**（`my_scene.xml` 六个方块全是正摆，yaw=0，此时新姿态与旧版 `R_DES` 等价）。要看效果跑旋转方块场景：
 
 ```bash
-python tests/test_grasp_pose.py   # 9 个纯 numpy 用例（yaw 估计/姿态正交/预抓高度/兼容性，Windows 也能跑）
-bash sim/scripts/pick_live.sh     # 实际抓取：终端会打印每块的抓取位姿 pos 与 yaw
+SIM_MODEL=sim/assets/franka_emika_panda/my_scene_yaw.xml bash sim/scripts/pick_live.sh
+# red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°
+# 终端会打印每块 抓取位姿 pos 与 yaw，夹爪两指会跟着方块角度转去抓
+python tests/test_grasp_pose.py   # 13 个纯 numpy 用例（均匀方形点云 yaw 0/15/30/45°、圆形不可靠、姿态正交、预抓高度、兼容性）
 ```
 
 ---

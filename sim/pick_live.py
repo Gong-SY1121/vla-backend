@@ -32,7 +32,21 @@ SIM_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SIM_DIR)
 OUT_DIR = os.path.join(PROJECT_ROOT, "outputs")      # 生成的图片统一放这里
 os.makedirs(OUT_DIR, exist_ok=True)
-MODEL_PATH = os.path.join(SIM_DIR, "assets", "franka_emika_panda", "my_scene.xml")
+# 默认场景 my_scene.xml；设环境变量 SIM_MODEL 可换场景（如 my_scene_yaw.xml 旋转方块）。
+# 相对路径依次按 当前目录 / 项目根 / sim 目录 去找，避免 cd 到 sim 后对不上。
+def _resolve_model():
+    m = os.environ.get("SIM_MODEL", "").strip()
+    if not m:
+        return os.path.join(SIM_DIR, "assets", "franka_emika_panda", "my_scene.xml")
+    if os.path.isabs(m) and os.path.exists(m):
+        return m
+    for base in (os.getcwd(), PROJECT_ROOT, SIM_DIR):
+        cand = os.path.abspath(os.path.join(base, m))
+        if os.path.exists(cand):
+            return cand
+    return m
+
+MODEL_PATH = _resolve_model()
 
 # ---------- 可选：把进度写进一个小文件，给网页/后端看 ----------
 # 由后端启动时会设环境变量 SIM_STATUS_FILE 指向一个 json 文件；不设就啥也不写，
@@ -111,6 +125,7 @@ R_DES = np.array([[-1.0, 0.0, 0.0],
                   [0.0, 0.0, -1.0]])
 
 MAX_RETRY = 2                  # 抓空时最多自动重试几次
+GRASP_DZ = 0.008               # 抓取时捏合中心比物体中心高多少（沿用旧版的手指抓上半部）
 
 
 
@@ -191,19 +206,21 @@ def make_phases(tasks, grasps=None):
         # 抓取目标的中心、姿态：优先用 3D 检测给出的 6-DoF 位姿，否则回退写死坐标
         g = grasps.get(color)
         if g is not None:
-            pick_center, R_pick = np.asarray(g[0], float), np.asarray(g[1], float).reshape(3, 3)
+            center, R_pick = np.asarray(g[0], float), np.asarray(g[1], float).reshape(3, 3)
         else:
-            pick_center, R_pick = CUBES[color].copy(), R_DES
-        # 预抓/抬升时保持同一姿态，只在竖直方向抬高
-        pre = pick_center + np.array([0.0, 0.0, 0.14])
+            center, R_pick = CUBES[color].copy(), R_DES
+        # 抓取点 = 物体中心再抬高 GRASP_DZ（沿用旧版手指抓物体上半部的习惯，
+        # 避免手指尖贴着桌面）；预抓/抬起保持同一姿态，只沿世界 +z 抬高。
+        pick_pt = center + np.array([0.0, 0.0, GRASP_DZ])
+        pre = center + np.array([0.0, 0.0, 0.14])
         start = len(phases)
         phases += [
             ("伸向 %s 上方" % color, 1.8, "move", (pre, R_pick)),
-            ("垂直下降", 1.0, "move", (pick_center.copy(), R_pick)),
+            ("垂直下降", 1.0, "move", (pick_pt, R_pick)),
             ("合爪", 0.7, "grip", 0.0),
             ("夹稳", 0.5, "hold", None),
             ("检查是否夹住", 0.05, "check", 0.008),
-            ("抬起", 1.4, "move", (pick_center + np.array([0.0, 0.0, 0.20]), R_pick)),
+            ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, 0.20]), R_pick)),
             ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, 0.20]), R_DES)),
             ("下降放到桌面", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
             ("松爪", 0.7, "grip", 255.0),

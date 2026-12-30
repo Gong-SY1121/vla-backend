@@ -42,32 +42,39 @@ PLACE_H = 0.20
 
 
 # ---------- yaw 估计 ----------
-def yaw_from_points(xy):
-    """从顶面点云的 (x, y)（世界系，水平面）估一个「主朝向角」yaw（弧度）。
+def yaw_from_points(xy, step_deg=0.5, min_points=10):
+    """从顶面点云的 (x, y)（世界系，水平面）估方块「一条边的朝向角」yaw（弧度）。
 
-    原理：把点云当作水平面里的二维点集，算它们的协方差矩阵 C，
-    取最大特征值对应的特征向量 v（点云拉得最长的方向）作为方块一条边的方向。
-    方块是正方形，这个方向模 90° 才有意义，所以把角归一化到 (-45°, 45°]，
-    这样 0° 表示边与世界 x 轴对齐，45° 表示转了 45°，等价于 -45°。
-    （正方形 90° 旋转对称：转 90° = 转 -90°，抓法没区别，夹爪两指本就可以反过来。）
+    做法：**最小外接矩形**。在 [0°, 90°) 里按 step_deg 扫方向角 θ，把点云转到以 θ
+    为轴的坐标系里，算轴对齐外接矩形的面积；面积最小时的 θ 就是方块一条边的方向。
+    正方形旋转 θ 后，沿 θ 的矩形面积 = a²（最小），沿 θ+45° 是 2a²，所以能稳定
+    恢复 yaw（模 90°：yaw 与 yaw±90° 等价，夹爪两指本就能反过来）。
 
-    入参 xy：形状 (N, 2) 的顶面点云 x/y 坐标。N 太小（<3）时退化为 yaw=0 并把
-    reliable 置 False。
-    返回 (yaw, reliable)：yaw 弧度；reliable 表示是否有足够的点支撑这个估计。
+    为什么不用 PCA：均匀正方形顶面的协方差矩阵是各向同性（两个特征值相等），
+    主方向完全由噪声决定 —— 实测 yaw=0/15/30/45° 的均匀方形点云 PCA 全估错。
+
+    入参 xy：形状 (N, 2) 的顶面点云 x/y 坐标。N 太小（<min_points）退回 yaw=0、
+    reliable=False。
+    返回 (yaw, reliable)：yaw 归一化到 (-45°, 45°]；reliable 看面积比：
+    正方形 ≈ 0.5（最小面积 a² / 最大面积 2a²，< 0.85 判可靠），圆形 ≈ 1（不可靠）。
     """
     xy = np.asarray(xy, dtype=float)
-    if xy.ndim != 2 or xy.shape[1] != 2 or xy.shape[0] < 3:
+    if xy.ndim != 2 or xy.shape[1] != 2 or xy.shape[0] < min_points:
         return 0.0, False
-    xy = xy - xy.mean(axis=0)
-    C = (xy.T @ xy) / xy.shape[0]           # 2x2 协方差（未除以自由度也一样）
-    w, v = np.linalg.eigh(C)
-    major = v[:, int(np.argmax(w))]         # 最大特征值对应的主方向
-    yaw = math.atan2(major[1], major[0])
-    # 归一化到 (-π/4, π/4]：正方形 90° 对称
-    yaw = (yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4
-    # 可.靠性：主方向要真的比垂直方向「长」一截，否则点云接近圆/杂乱，yaw 没意义
-    eig_ratio = float(w.max() / max(w.min(), 1e-12))
-    reliable = bool(eig_ratio >= 1.5)
+    xy = xy - xy.mean(axis=0)                 # 去中心，数值更稳
+    degs = np.arange(0.0, 90.0, step_deg)
+    areas = np.empty(degs.size)
+    for i, d in enumerate(degs):
+        t = math.radians(float(d))
+        c, s = math.cos(t), math.sin(t)
+        u = c * xy[:, 0] + s * xy[:, 1]
+        v = -s * xy[:, 0] + c * xy[:, 1]
+        areas[i] = (u.max() - u.min()) * (v.max() - v.min())
+    i_min = int(np.argmin(areas))
+    best_deg = float(degs[i_min])
+    reliable = bool(areas[i_min] / max(float(areas.max()), 1e-18) < 0.85)
+    yaw = math.radians(best_deg)
+    yaw = (yaw + math.pi / 4) % (math.pi / 2) - math.pi / 4   # 归一化到 (-45°, 45°]
     return float(yaw), reliable
 
 
