@@ -40,30 +40,36 @@ PROMPT = """你是一台机械臂的大脑。下面这张图是从正上方拍�
 
 人的指令：%s
 
-这个机械臂只会一种动作：把某个方块整个夹起来，平放到桌面上的空位。
-它不会叠放（不能放到别的方块上面），不会推、不会倒。
+这个机械臂会两种动作：
+1) 把某个方块整个夹起来，平放到桌面上的空位；
+2) 把某个方块夹起来，叠放到另一个本来就在桌面上的方块正上方（只支持叠一层，不会推、不会倒）。
 
 你不用自己算位置，只回答两件事：
 1. pick：要搬哪个颜色的方块（英文颜色名）。
-2. 放到哪里，两种写法选一种：
+2. 放到哪里，三种写法选一种：
    A. 指令说"放到某个方块的左边/右边/旁边"——用这种：
       {"pick":"purple","side":"left","ref":"yellow"}
       side 只能填 left / right / near，near 表示旁边、附近。
    B. 指令要搬到某个具体位置，或者你想直接指个点——用这种：
       {"pick":"purple","place":[u,v]}
       [u,v] 是图上的像素坐标，要选桌面上空旷、没被方块占着的地方。
+   C. 指令说"放到某个方块上面/叠在某个方块上"——用这种：
+      {"pick":"red","on":"blue"}
+      on 填底下那个方块的英文颜色名，它必须本来就在桌面上、且没有叠在别的东西上面。
 
 要搬多块就写在 plan 列表里，最多 3 条，格式：
 {"plan":[{"pick":"purple","side":"left","ref":"yellow"}]}
 
 例子：
 指令"把紫色方块放到黄色方块左边" 回复 {"plan":[{"pick":"purple","side":"left","ref":"yellow"}]}
+指令"把红色方块放到蓝色方块上面" 回复 {"plan":[{"pick":"red","on":"blue"}]}
 指令"把红色方块挪到空的地方" 回复 {"plan":[{"pick":"red","side":"any"}]}
 指令"搬走蓝色方块" 回复 {"plan":[{"pick":"blue","side":"any"}]}
 
 注意：
 - 说"放到某个方块左边/右边/旁边"是能做到的，用 A 写法回答，不要给空计划。
-- 只有指令要搬的颜色图上真的没有，或要求叠放，才回复 {"plan":[]}。
+- 说"放到某个方块上面/叠起来"用 C 写法回答；只允许叠一层，叠放时不要同时把底下那块也写进 plan。
+- 只有指令要搬的颜色图上真的没有，或要求叠两层以上/放到不存在的东西上，才回复 {"plan":[]}。
 - 只输出一个 JSON 对象，不要输出解释文字，不要用代码块包裹。"""
 
 COLOR_WORDS = {
@@ -82,6 +88,23 @@ AREA_Y = (-0.40, 0.40)         # 桌面坐标 y 范围
 CLEAR = 0.09                   # 落点离别的方块 / 别的落点至少这么远（米）= 12cm
 MAX_TASKS = 3                  # 最多搬几块（每块 11 秒左右，再多就太久了）
 REL_OFFSET = 0.10              # "放到某方块的左边/右边" 离它多远（米，必须 > CLEAR）
+
+# 叠放（把一块放到另一块正上方）：只支持单层，底下方块必须本来就在桌面上。
+CUBE_H = 2.0 * look.CUBE_HALF  # 方块高度（米）= 0.044
+STACK_CLEAR = 0.004            # 松爪前被搬方块底部离下方方块顶面的余量（米）
+GRASP_DZ = 0.008               # 与 pick_live.GRASP_DZ 保持一致：捏合中心比物体中心高 8mm
+
+
+def stack_drop(ref_center, clearance=STACK_CLEAR):
+    """由底下方块中心算出「叠放落点」（= make_phases 里 move 的捏合中心目标）。
+
+    方块中心应停在 ref_center.z + CUBE_H（底面刚好贴住下方顶面）再向上留 clearance，
+    而夹爪捏合中心比被夹方块中心高 GRASP_DZ，所以捏合中心目标 =
+    ref_center.z + CUBE_H + clearance + GRASP_DZ。
+    返回 np.array([x, y, z])（x/y 用底下方块中心，叠在正上方）。
+    """
+    x, y, z = (float(ref_center[0]), float(ref_center[1]), float(ref_center[2]))
+    return np.array([x, y, z + CUBE_H + clearance + GRASP_DZ])
 
 # 照片上的方向 → 桌面坐标该往哪边偏。
 # 实测：照片上 u 变大 → x 变大；照片上 v 变大 → y 变小。
@@ -250,6 +273,11 @@ def to_tasks(plan, found, Xw, Yw):
     # 障碍物 = 现在桌上所有方块的位置；之后每个新落点也算障碍，免得两两撞上
     blockers = [(float(p[0]), float(p[1])) for p in found.values()]
 
+    # 计划里的「叠放底下方块」：不能同时被搬走，且一块只能被叠一次（单层叠放）
+    stack_refs = {str(it.get("on") or "").strip().lower()
+                  for it in plan if isinstance(it, dict) and it.get("on")}
+    stacked_on = []
+
     for item in plan:
         if len(tasks) >= MAX_TASKS:
             print("   （超过 %d 个任务，后面的不要了）" % MAX_TASKS)
@@ -262,6 +290,32 @@ def to_tasks(plan, found, Xw, Yw):
             continue
         if any(c == color for c, _ in tasks):
             print("   跳过 %s：同一块不能搬两次" % color)
+            continue
+        if color in stack_refs:
+            print("   跳过 %s：它是别人要叠上去的底座，不能搬走" % color)
+            continue
+
+        # ---- 叠放：直接放到 ref 方块正上方（不经过「离障碍 9cm」的推开逻辑）----
+        on = str(item.get("on") or "").strip().lower()
+        if on:
+            if on == color:
+                print("   跳过 %s：不能叠在自己上面" % color)
+                continue
+            if on not in found:
+                print("   跳过 %s：照片里没看到要叠上去的 %s 方块" % (color, on))
+                continue
+            if on in stacked_on:
+                print("   跳过 %s：%s 上已经叠了一块（只支持单层叠放）" % (color, on))
+                continue
+            if on in [c for c, _ in tasks]:
+                print("   跳过 %s：%s 已经被搬走，不能当底座" % (color, on))
+                continue
+            drop = stack_drop(found[on])
+            print("   %-7s → 叠在 %s 上面 (%.3f, %.3f) 高度 z=%.3f %s"
+                  % (color, on, drop[0], drop[1], drop[2], item.get("why", "")))
+            tasks.append((color, drop))
+            stacked_on.append(on)
+            used.append((float(drop[0]), float(drop[1])))
             continue
 
         guards = blockers + used
@@ -338,9 +392,54 @@ def _parse_side(instruction):
     return side, at
 
 
+# 规则版认识的叠放说法（"把红色放到蓝色上面"这种）
+STACK_WORDS = ["上面", "上方", "顶上", "顶部", "上边", "叠在", "叠到", "叠放",
+               "堆在", "堆到", "on top", "onto", "above"]
+
+
+def _parse_stack(instruction):
+    """从指令里找叠放词，返回 (词在句中的下标, 用的词)；找不到返回 (-1, "")
+    英文 "on top of" 比 "on top" 更精确（下标指到 of 后面）。"""
+    low = instruction.lower()
+    if "on top of" in low:
+        return low.find("on top of") + len("on top of"), "on top of"
+    at, word = -1, ""
+    for w in STACK_WORDS:
+        p = low.find(w)
+        if p >= 0 and (at < 0 or p < at):
+            at, word = p, w
+    return at, word
+
+
+def _find_ref(hits, at, prefer_after=False):
+    """找方位/叠放词 at 的「参照物」：离它最近的颜色词。
+    默认先看前面 ≤5 字，没有就往后 ≤8 字（中文"蓝色方块上面"）；
+    prefer_after=True 时先看后面（英文"red on top of blue" / "red above blue"）。
+    返回 (颜色, 颜色在句中的下标)，找不到返回 ("", -1)。"""
+    def _before():
+        best = None
+        for p, c in hits:
+            if 0 <= at - p <= 5 and (best is None or (at - p) < best[0]):
+                best = (at - p, c, p)
+        return best
+
+    def _after():
+        best = None
+        for p, c in hits:
+            if 0 < p - at <= 8 and (best is None or (p - at) < best[0]):
+                best = (p - at, c, p)
+        return best
+
+    best = (_after() if prefer_after else _before())
+    if best is None:
+        best = (_before() if prefer_after else _after())
+    return (best[1], best[2]) if best is not None else ("", -1)
+
+
 def rule_plan(found, instruction):
     """规则版大脑：从指令里找颜色词（按出现先后）；
     如果说了"放到某方块左边/右边/旁边"（参照物颜色紧挨着方位词），就真的放到它左边/右边/旁边；
+    如果说了"放到某方块上面/叠在…上"（参照物颜色紧挨着叠放词），就叠到它正上方（单层）；
     否则自动找个空位。"""
     low = instruction.lower()
     hits = []
@@ -350,22 +449,31 @@ def rule_plan(found, instruction):
             hits.append((min(pos), color))
     hits.sort()
 
+    # 叠放优先：指令里有叠放词、且旁边能找到底座方块
+    stack_at, stack_word = _parse_stack(instruction)
+    if stack_at >= 0:
+        # 英文语序是 "red on top of blue"/"red above blue"：底座在后面
+        s_ref, s_ref_pos = _find_ref(
+            hits, stack_at, prefer_after=stack_word in ("on top of", "onto", "above"))
+        if s_ref in found:
+            s_colors = [c for p, c in hits if 0 <= p < s_ref_pos] or \
+                       [c for _, c in hits if c != s_ref]
+            if s_colors:
+                color = s_colors[0]
+                if len(s_colors) > 1:
+                    print("   （规则版只叠一块，先搬 %s，其余忽略）" % color)
+                drop = stack_drop(found[s_ref])
+                print("   %-7s → 叠在 %s 上面 (%.3f, %.3f) 高度 z=%.3f"
+                      % (color, s_ref, drop[0], drop[1], drop[2]))
+                return [(color, drop)]
+
     side, side_at = _parse_side(instruction)
 
     # 找"参照物"：方位词前面紧挨着的颜色词（中文："黄色方块左边"），
     # 前面没有就往后找（英文语序："purple left of yellow"）
-    ref, ref_pos = "", -1
+    ref, ref_pos = ("", -1)
     if side and side_at >= 0:
-        best = None
-        for p, c in hits:
-            if 0 <= side_at - p <= 5 and (best is None or (side_at - p) < best[0]):
-                best = (side_at - p, c, p)
-        if best is None:
-            for p, c in hits:
-                if 0 < p - side_at <= 8 and (best is None or (p - side_at) < best[0]):
-                    best = (p - side_at, c, p)
-        if best is not None:
-            ref, ref_pos = best[1], best[2]
+        ref, ref_pos = _find_ref(hits, side_at)
 
     if ref:
         colors = [c for p, c in hits if 0 <= p < ref_pos] or \

@@ -225,7 +225,7 @@ def make_phases(tasks, grasps=None):
             ("检查是否夹住", 0.05, "check", 0.008),
             ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, SAFE_H]), R_pick)),
             ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
-            ("下降放到桌面", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
+            ("下降放置", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
             ("松爪", 0.7, "grip", 255.0),
             ("等方块站稳", 0.4, "hold", None),
             ("把手抬开", 1.0, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
@@ -511,7 +511,9 @@ def main():
         else:
             print("没拿到新任务，沿用写死的任务表：")
         for color, dst in TASKS:
-            print("   搬 %-7s → 放到 (%.3f, %.3f)" % (color, dst[0], dst[1]))
+            print("   搬 %-7s → 放到 (%.3f, %.3f)，捏合高度 z=%.3f%s"
+                  % (color, dst[0], dst[1], dst[2],
+                     "（叠放）" if dst[2] > 0.03 else ""))
         PHASES, RETRY_TO = make_phases(TASKS, grasps)   # 坐标、任务、6-DoF 抓取位姿都定了，重新生成剧本
 
         # 把任务表写进状态文件，网页上就能看到"要搬哪几块、放到哪"
