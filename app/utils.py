@@ -1,3 +1,12 @@
+"""utils.py —— 通用工具：解析视觉模型吐出的 JSON 结果。
+
+核心函数 safe_parse_action_json：把模型返回的一段文本（可能夹带废话、
+Markdown 代码块）清洗成严格校验过的 {"action": ..., "bbox": [...]} 字典，
+并返回统一信封 {"ok": bool, "msg": str, "data": dict | None}。
+
+设计原则：模型输出不可信（会瞎编坐标、会偷懒输出 none），
+所以这里做「宁可拒绝、不可放行」的防御式校验。
+"""
 import re
 import json
 from typing import Dict, Any, Optional
@@ -76,7 +85,7 @@ if __name__ == "__main__":
         "{\"action\":\"grasp\",\"bbox\":[500,500,500,500]}",    # 退化框 → 应拒绝
         "{\"action\":\"grasp\",\"bbox\":[900,200,100,400]}",    # 顺序反了 → 应拒绝
         "{\"action\":\"grasp\",\"bbox\":[1,2,3]}",             # 只有 3 个数 → 应拒绝
-        "随便乱文字没有大括号"
+        "随便乱文字没有大括号",
         '{"action":"none"}',                                  # 拒识 → 应通过
         '{"action":"grasp","bbox":[500,500,500,500]}',        # 退化框 → 应拒绝
 

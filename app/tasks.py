@@ -66,6 +66,7 @@ def async_vision_qa(image_path: str, prompt: str) -> dict:
         logger.error(f"图片读取失败 | 图片={image_path[:100]} | 详情={result[:200]}")
         return {"ok": False, "error_type": "image_error", "error": result, "data": None}
 
+
     # ---------- 第三步：成功，把 JSON 字符串转成 dict 装进信封 ----------
     try:
         data = json.loads(result)

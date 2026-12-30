@@ -22,7 +22,6 @@ from pathlib import Path
 # 让 `python -m app.main`、`python eval/eval.py` 这类手动启动也能拿到 Key。
 _ROOT = Path(__file__).resolve().parent.parent
 
-
 def _load_dotenv(path):
     if not path.exists():
         return

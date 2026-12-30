@@ -80,30 +80,44 @@ class VisionAgent:
             "temperature": 0,          # 尽量稳定，方便评测
             "max_tokens": self.max_tokens,
         }
-        if "deepseek" in self.base_url:
-            body["thinking"] = {"type": "disabled"}   # DeepSeek 默认开思考，关掉更快更省
 
+        # DeepSeek 特有处理：默认会开启"思考模式"，这里关掉，更快更省 token
+        if "deepseek" in self.base_url:
+            body["thinking"] = {"type": "disabled"}
+
+        # 发送 HTTP 请求到云端接口
         try:
             resp = requests.post(
-                self.base_url + "/chat/completions",
-                headers={"Authorization": "Bearer " + self.api_key,
-                         "Content-Type": "application/json"},
-                json=body, timeout=self.timeout,
+                self.base_url + "/chat/completions",                 # 对话接口路径
+                headers={"Authorization": "Bearer " + self.api_key,  # 身份认证
+                         "Content-Type": "application/json"},        # 声明请求体是 JSON
+                json=body, timeout=self.timeout,                     # body 自动转 JSON；超时由配置决定
             )
         except Exception as e:
+            # 网络层错误：断网 / DNS 解析失败 / 连接超时等
             raise RuntimeError(f"云端视觉模型网络错误: {e}") from e
+
+        # 状态码校验：非 200 视为失败，截取前 300 字符方便排查
         if resp.status_code != 200:
             raise RuntimeError(f"云端视觉模型返回 HTTP {resp.status_code}: {resp.text[:300]}")
+
+        # 解析返回内容：逐层取值 choices[0].message.content
         try:
             content = resp.json()["choices"][0]["message"].get("content") or ""
         except Exception as e:
+            # 响应不是合法 JSON，或字段结构不符合预期
             raise RuntimeError(f"云端视觉模型返回格式异常: {resp.text[:300]}") from e
+
+        # 内容非空校验：模型可能返回空串
         if not content.strip():
             raise RuntimeError(f"云端视觉模型返回空内容: {resp.text[:300]}")
+
+        # 全部检查通过，返回模型正文（预期是一段 JSON 字符串）
         return content
 
     # ---------- 推理入口（对外签名不变）----------
     def infer(self, image_path: str, prompt: str) -> str:
+
         try:
             image = _load_image(image_path)
         except Exception as e:
