@@ -45,6 +45,11 @@ SCENARIOS = [
 ]
 
 
+def _r2(x):
+    """保留 2 位小数，并把 -0.0 归一成 0.0（避免 CSV 里出现 -0.0 的无意义 diff）"""
+    return round(float(x), 2) + 0.0
+
+
 def _reset(model, data):
     """所有物体回到 XML 里的初始状态（机械臂在零位也没关系，拍照时会摆到 LOOK_POSE）"""
     data.qpos[:] = model.qpos0
@@ -94,9 +99,9 @@ def _measure(model, data, cam_cfg, lift):
         for method, est in (("new", new), ("old", old)):
             e = (est - gt) * 1000.0
             rows.append({"color": color, "method": method, "detected": 1,
-                         "dx_mm": round(float(e[0]), 2), "dy_mm": round(float(e[1]), 2),
-                         "dz_mm": round(float(e[2]), 2),
-                         "err_3d_mm": round(float(np.linalg.norm(e)), 2),
+                         "dx_mm": _r2(e[0]), "dy_mm": _r2(e[1]),
+                         "dz_mm": _r2(e[2]),
+                         "err_3d_mm": _r2(np.linalg.norm(e)),
                          "top_z": round(float(d["top_z"]), 4), "n_px": d["n_px"]})
     return rows, frame["depth_info"]
 
