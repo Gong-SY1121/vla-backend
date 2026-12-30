@@ -166,6 +166,7 @@ vla-backend/
 │   ├── depth.py               离屏 RGB-D 渲染 + 深度单位自检（米 / 归一化自动识别）
 │   ├── geometry.py            针孔相机模型（投影 / 反投影 / 平面兜底，纯 numpy）
 │   ├── pick_live.py           实时窗口执行搬运（自写 IK + 6-DoF 抓取位姿 + 抓取检测 + 重试）
+│   ├── collision_watch.py     搬运过程擦碰监测（非目标方块位移 / 与夹爪接触，SIM_WATCH=1 开启）
 │   ├── view_live.py           实时窗口看 3D 定位效果（可拖动旋转；--play 动态掉落演示）
 │   ├── egl_patch.py           WSL 无显卡时的 Mesa 软件渲染补丁
 │   ├── scripts/               env.sh / open.sh / pick_live.sh / view_live.sh
@@ -180,6 +181,8 @@ vla-backend/
 │   ├── results*.csv           历史基线明细（results.csv 为最近一次评测输出；results_3d.csv 为 3D 定位明细）
 ├── tests/
 │   ├── test_geometry.py       相机几何 + 深度标定的纯 numpy 单测（11 例，无需 MuJoCo）
+│   ├── test_grasp_pose.py     6-DoF 抓取位姿 + yaw + 姿态插值的纯 numpy 单测（16 例）
+│   ├── test_collision_watch.py 擦碰监测逻辑的纯 numpy 单测（7 例）
 │   └── test_vision_agent.py   单次调用 VisionAgent 的小脚本
 ├── docs/figures/              README 引用的结果图（3D 定位效果图）
 ├── outputs/                   运行生成物（look.png、look3d_*.png/gif 等，已忽略）
@@ -345,9 +348,14 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 
 - **yaw（水平朝向角）**：用**最小外接矩形**——在 [0°, 90°) 扫方向角 θ，把顶面点云转到以 θ 为轴的坐标里算轴对齐外接矩形面积，面积最小时的 θ 就是方块一条边的方向；正方形 90° 对称，角度归一化到 (−45°, 45°]。可靠性看面积比（最小/最大）：正方形 ≈ 0.5（<0.85 判可靠），圆形 ≈ 1（不可靠 → yaw 退回 0）。
   踩过的坑：最早用 PCA 主成分方向估 yaw——**真实顶面点云是均匀填充的 44×44mm 正方形，协方差矩阵各向同性（两个特征值相等）**，PCA 主方向完全由噪声决定（实测 0/15/30/45° 全估错）；换成最小外接矩形后 4 组全对（误差 <1°）。
-- **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 1 列两指开合方向沿 yaw，第 2 列正交补。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
+- **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 2 列两指开合方向 `(-sin yaw, cos yaw, 0)`，第 1 列正交补。yaw=0 时恰好等于 `pick_live.R_DES`，所以任意 yaw 的姿态都只是 `R_DES` 绕 z 转一个角（姿态插值走最短弧，不会凭空多转 180°）。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
 
-`pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」（抓取点仍是物体中心 + 8mm，与旧版一致），`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪的指尖仍朝下，但**两指开合方向会跟着方块朝向转**；预抓 / 抬升保持同一姿态、只沿世界 +z 抬高。
+`pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」（抓取点仍是物体中心 + 8mm，与旧版一致），`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪的指尖仍朝下，但**两指开合方向会跟着方块朝向转**。
+
+**防擦碰（A 姿态插值 + B 高位转姿态）**：
+- **A**：`move` 阶段同步对位置和姿态插值——进入阶段时快照当前姿态 `R0`，用 `grasp_pose.slerp_rotation(R0, R_des, s)`（四元数 slerp，走最短弧）平滑过渡，不再在阶段切换瞬间把姿态目标直接跳成 `R_pick`、让手腕原地甩转扫到旁边的方块。
+- **B**：抓取前先升到高空安全高度 `SAFE_H = 0.20m`（`伸向 <颜色> 上方（高空转向）`），**姿态转向只在 0.20m 高空完成**，再 `垂直下降`（1.4s）到抓取点；搬运/放下同样在 0.20m 高度水平移动。阶段间水平移动时夹爪与桌面方块始终保持 ≥0.15m 间隙。
+- **擦碰监测**：`SIM_WATCH=1` 开启（`collision_watch.py`），每帧检查「非当前搬运目标的方块单帧位移 > 3mm」和「与夹爪/手臂 geom 接触」，结束时打印汇总；阈值可用 `SIM_WATCH_MM` 调。
 
 **默认场景里看不出差别**（`my_scene.xml` 六个方块全是正摆，yaw=0，此时新姿态与旧版 `R_DES` 等价）。要看效果跑旋转方块场景：
 
@@ -355,7 +363,11 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 SIM_MODEL=sim/assets/franka_emika_panda/my_scene_yaw.xml bash sim/scripts/pick_live.sh
 # red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°
 # 终端会打印每块 抓取位姿 pos 与 yaw，夹爪两指会跟着方块角度转去抓
-python tests/test_grasp_pose.py   # 13 个纯 numpy 用例（均匀方形点云 yaw 0/15/30/45°、圆形不可靠、姿态正交、预抓高度、兼容性）
+
+# 带擦碰监测跑（旋转场景；结束时看 [擦碰监测] 通过/发现）
+SIM_WATCH=1 SIM_MODEL=sim/assets/franka_emika_panda/my_scene_yaw.xml bash sim/scripts/pick_live.sh
+python tests/test_grasp_pose.py     # 16 个纯 numpy 用例（yaw + 姿态 + slerp 插值）
+python tests/test_collision_watch.py # 7 个纯 numpy 用例（擦碰监测逻辑）
 ```
 
 ---

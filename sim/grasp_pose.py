@@ -12,11 +12,15 @@
 输出的是一个完整的目标位姿 (pos, R_des)：
   - pos   夹爪捏合中心在世界系里的位置（抓取时手指尖实际所在点）
   - R_des 夹爪 palm 的期望姿态（世界系旋转矩阵），满足 pick_live.pinch 的约定：
-      第 1 列（x）朝「指尖方向」，本例指尖朝下 = (0,0,-1)；
-      第 2 列（y）朝「两指开合方向」，本例沿方块 yaw 方向；
-      第 3 列（z）= x × y，是 hand 本体系 +z（pick_live.pinch 用它的第 3 列当指尖方向）。
-  所以 R_des 的构造是：x 列 = 指尖方向（世界系 -z），y 列 = 开合方向（yaw），
-  z 列 = 它们的叉积，就能和 pick_live.solve_ik 里 6 维「位置+姿态」误差对齐。
+      第 3 列（z）朝「指尖方向」，本例指尖朝下 = (0,0,-1)；
+      第 2 列（y）朝「两指开合方向」（Panda 手指关节沿 hand 局部 y 轴滑动），
+      第 1 列（x）= 第 2 列 × 第 3 列（右手系正交补）。
+    要求 yaw=0 时恰好等于 pick_live.R_DES（两指沿世界 y 轴开合、指尖朝下），
+    这样 R_DES 与 R(yaw) 之间是纯绕 z 轴的 yaw 旋转，插值/切换都走最短路径，
+    不会凭空多转 180°。
+  所以 R_des 的构造是：y 列 = 开合方向 = (-sin yaw, cos yaw, 0)，
+  z 列 = (0, 0, -1)，x 列 = y × z = (-cos yaw, -sin yaw, 0)，
+  就能和 pick_live.solve_ik 里 6 维「位置+姿态」误差对齐。
 
 注意：本模块几何部分不 import mujoco，yaw / 位姿构造都能在 Windows 上直接单测。
 """
@@ -26,14 +30,17 @@ import numpy as np
 
 # 夹爪本体系约定（务必和 pick_live.py 里 pinch / solve_ik 的用法一致）：
 #   - 指尖方向 = palm 本体系的 +z（pick_live.pinch 用 xmat[hand][:,2] 当指尖方向）。
+#   - 手指开合方向 = palm 本体系的 +y（Panda 的 finger_joint 沿 hand 局部 y 轴滑动）。
 #   - R_des 的列分别是 palm 本体系的 x / y / z 轴在世界系的分量。
 # 抓方块时我们希望：
 #   - 指尖垂直朝下抓（指尖方向 = 世界 -z）;
-#   - 两指沿方块的 yaw 方向张开（开合方向 = 世界系里 yaw 角对应的水平单位向量）。
+#   - 两指沿方块的边方向开合（开合方向 = 水平面里垂直于 yaw 的单位向量）；
+#   - yaw=0 时与 pick_live.R_DES 完全一致（两指沿世界 y），这样任意 yaw 的
+#     姿态都只是 R_DES 绕 z 转一个角 —— 姿态插值走最短弧，不会凭空多转 180°。
 # 于是：
-#   R_des[:, 2] = (0, 0, -1)          # palm +z = 指尖方向 = 朝下
-#   R_des[:, 0] = 开合方向（yaw）      # palm +x = 两指开合方向
-#   R_des[:, 1] = R_des[:, 2] × R_des[:, 0]   # palm +y，保证右手正交
+#   R_des[:, 2] = (0, 0, -1)                 # palm +z = 指尖方向 = 朝下
+#   R_des[:, 1] = (-sin yaw, cos yaw, 0)     # palm +y = 两指开合方向（yaw=0 时为 (0,1,0)）
+#   R_des[:, 0] = R_des[:, 1] × R_des[:, 2] = (-cos yaw, -sin yaw, 0)   # palm +x，右手系
 TIP_DIR_DOWN = np.array([0.0, 0.0, -1.0])   # 垂直向下抓取
 
 # 预抓 / 放置的竖直偏移（米）。抓取「顶上先抬这么高再下降」、放置「先抬这么高再放下」。
@@ -84,16 +91,16 @@ def grasp_orientation(yaw):
 
     约定（见模块 docstring）：
       R_des[:, 2] = 指尖方向 = 垂直朝下 (0,0,-1)；
-      R_des[:, 0] = 两指开合方向 = yaw 角对应的水平单位向量 (cos yaw, sin yaw, 0)；
-      R_des[:, 1] = 第 3 列 × 第 0 列（右手系）。
-    手指开合沿 yaw 方向 → 夹爪能「包住」方块与边对齐；对正方形，yaw 与 yaw±90° 等价。
+      R_des[:, 1] = 两指开合方向 = (-sin yaw, cos yaw, 0)（yaw=0 时是 (0,1,0)，
+                    与 pick_live.R_DES 一致）；
+      R_des[:, 0] = 第 1 列 × 第 2 列 = (-cos yaw, -sin yaw, 0)，右手系。
+    手指开合沿方块边方向 → 夹爪能「包住」方块与边对齐；对正方形，yaw 与 yaw±90° 等价。
     """
     c, s = math.cos(yaw), math.sin(yaw)
-    grip_dir = np.array([c, s, 0.0])          # 开合方向（水平）
-    zaxis = TIP_DIR_DOWN                        # 指尖方向（向下）
-    yaxis = np.cross(zaxis, grip_dir)         # 正交补
-    R = np.stack([grip_dir, yaxis, zaxis], axis=1)   # 列 = palm x/y/z
-    return R
+    yaxis = np.array([-s, c, 0.0])          # 开合方向（水平，yaw + 90°）
+    zaxis = TIP_DIR_DOWN                    # 指尖方向（向下）
+    xaxis = np.cross(yaxis, zaxis)          # 正交补
+    return np.stack([xaxis, yaxis, zaxis], axis=1)   # 列 = palm x/y/z
 
 
 def grasp_pose(center, yaw, dz_lift=0.0):
@@ -118,6 +125,61 @@ def approach(center, yaw, dz=APPROACH_H):
     """
     pos = np.asarray(center, dtype=float).reshape(3) + np.array([0.0, 0.0, dz])
     return pos, grasp_orientation(yaw)
+
+
+# ---------- 姿态插值（阶段间平滑过渡，避免手腕在低空突然转向）----------
+def _mat_to_quat(R):
+    """3x3 旋转矩阵 -> 单位四元数 (w, x, y, z)。Shepperd 分支写法，数值稳定。"""
+    w = 1.0 + R[0, 0] + R[1, 1] + R[2, 2]
+    if w > 1e-6:
+        s = math.sqrt(w) * 2.0
+        q = (0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s)
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        q = ((R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s)
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        q = ((R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s)
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        q = ((R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s)
+    q = np.array(q, dtype=float)
+    return q / np.linalg.norm(q)
+
+
+def _quat_to_mat(q):
+    """单位四元数 (w, x, y, z) -> 3x3 旋转矩阵。"""
+    w, x, y, z = q
+    s = 2.0 / float(w * w + x * x + y * y + z * z)
+    return np.array([
+        [1.0 - s * (y * y + z * z), s * (x * y - w * z),       s * (x * z + w * y)],
+        [s * (x * y + w * z),       1.0 - s * (x * x + z * z), s * (y * z - w * x)],
+        [s * (x * z - w * y),       s * (y * z + w * x),       1.0 - s * (x * x + y * y)],
+    ])
+
+
+def slerp_rotation(R0, R1, t):
+    """两个旋转矩阵之间按参数 t 做球面线性插值（四元数 slerp，走最短弧）。
+
+    t=0 返回 R0，t=1 返回 R1，中间沿最短旋转路径匀速过渡（不是逐元素线性插值，
+    逐元素会不再正交、IK 姿态误差也会算错）。
+    注意：R0、R1 是正交矩阵（det=+1），如 grasp_orientation 的输出。
+    """
+    q0 = _mat_to_quat(np.asarray(R0, dtype=float).reshape(3, 3))
+    q1 = _mat_to_quat(np.asarray(R1, dtype=float).reshape(3, 3))
+    dot = float(np.dot(q0, q1))
+    if dot < 0.0:                        # 四元数双覆盖：取最短弧
+        q1 = -q1
+        dot = -dot
+    t = float(np.clip(t, 0.0, 1.0))
+    if dot > 0.9995:                     # 夹角极小时退化为线性插值，避免除零
+        q = q0 + t * (q1 - q0)
+        q = q / np.linalg.norm(q)
+    else:
+        th = math.acos(min(dot, 1.0))
+        sth = math.sin(th)
+        q = (math.sin((1.0 - t) * th) * q0 + math.sin(t * th) * q1) / sth
+    return _quat_to_mat(q)
 
 
 # ---------- 从 detect_verbose 结果直接出位姿 ----------

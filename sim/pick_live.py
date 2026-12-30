@@ -126,6 +126,7 @@ R_DES = np.array([[-1.0, 0.0, 0.0],
 
 MAX_RETRY = 2                  # 抓空时最多自动重试几次
 GRASP_DZ = 0.008               # 抓取时捏合中心比物体中心高多少（沿用旧版的手指抓上半部）
+SAFE_H = 0.20                  # 高空转移/转动姿态的安全高度（捏合中心相对物体中心抬高多少）
 
 
 
@@ -212,20 +213,22 @@ def make_phases(tasks, grasps=None):
         # 抓取点 = 物体中心再抬高 GRASP_DZ（沿用旧版手指抓物体上半部的习惯，
         # 避免手指尖贴着桌面）；预抓/抬起保持同一姿态，只沿世界 +z 抬高。
         pick_pt = center + np.array([0.0, 0.0, GRASP_DZ])
-        pre = center + np.array([0.0, 0.0, 0.14])
+        # 先升到「高空安全高度」再转姿态 + 水平移动，最后垂直下降到抓取点：
+        # 姿态旋转（yaw 对齐）只发生在高空，避免在低空/邻块旁边甩手腕扫到别的方块。
+        pre = center + np.array([0.0, 0.0, SAFE_H])
         start = len(phases)
         phases += [
-            ("伸向 %s 上方" % color, 1.8, "move", (pre, R_pick)),
-            ("垂直下降", 1.0, "move", (pick_pt, R_pick)),
+            ("伸向 %s 上方（高空转向）" % color, 1.8, "move", (pre, R_pick)),
+            ("垂直下降", 1.4, "move", (pick_pt, R_pick)),
             ("合爪", 0.7, "grip", 0.0),
             ("夹稳", 0.5, "hold", None),
             ("检查是否夹住", 0.05, "check", 0.008),
-            ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, 0.20]), R_pick)),
-            ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, 0.20]), R_DES)),
+            ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, SAFE_H]), R_pick)),
+            ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
             ("下降放到桌面", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
             ("松爪", 0.7, "grip", 255.0),
             ("等方块站稳", 0.4, "hold", None),
-            ("把手抬开", 1.0, "move", (drop + np.array([0.0, 0.0, 0.20]), R_DES)),
+            ("把手抬开", 1.0, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
         ]
         for k in range(len(phases) - start):
             retry_to[start + k] = start     # 本任务每一句，抓空都跳回本任务开头
@@ -270,6 +273,23 @@ class _NullViewer:
         return False
 
 
+def _make_watch(model, data):
+    """按环境变量 SIM_WATCH 开启擦碰监测（默认关，不改变原有行为）。
+    SIM_WATCH=1 开启；SIM_WATCH_MM 可改位移阈值（默认 3mm）。"""
+    flag = os.environ.get("SIM_WATCH", "").strip().lower()
+    if flag in ("", "0", "false", "off", "no"):
+        return None
+    try:
+        from collision_watch import CollisionWatch
+        mm = float(os.environ.get("SIM_WATCH_MM", "3.0"))
+        watch = CollisionWatch(model, data, push_mm=mm)
+        print("[擦碰监测] 已开启：非目标方块单帧位移 > %.1f mm 或与夹爪/手臂接触会报警" % mm)
+        return watch
+    except Exception as exc:
+        print("[擦碰监测] 初始化失败：%s" % exc)
+        return None
+
+
 def run_loop(model, data, viewer):
     """主循环：每个窗口帧推进 10 个物理步(20ms)，并把状态同步给窗口"""
     dt = model.opt.timestep
@@ -282,7 +302,9 @@ def run_loop(model, data, viewer):
     t_start = data.time
     p0 = pinch(model, data).copy()
     g0 = float(data.ctrl[7])
+    R0 = data.xmat[model.body("hand").id].reshape(3, 3).copy()   # 本阶段起点的夹爪姿态
     entering = True
+    watch = _make_watch(model, data)                             # 可选：擦碰监测
 
     while viewer.is_running():
         frame_begin = time.perf_counter()
@@ -313,6 +335,9 @@ def run_loop(model, data, viewer):
                 continue
 
             if entering:
+                # 记下本阶段起点的夹爪姿态：move 阶段把姿态从它平滑插值到目标 R_des，
+                # 避免阶段切换瞬间姿态阶跃、手腕原地甩转扫到旁边的方块。
+                R0 = data.xmat[model.body("hand").id].reshape(3, 3).copy()
                 print("[%5.2fs] %s" % (data.time, name))
                 entering = False
 
@@ -353,11 +378,16 @@ def run_loop(model, data, viewer):
             if kind == "move":
                 target_pos, R_des = _split_move_arg(arg)
                 target = p0 + s * (target_pos - p0)
-                data.ctrl[:7] = solve_ik(model, data, target, R_des=R_des)
+                # 位置和姿态同步平滑过渡：s=0 是起点姿态 R0，s=1 是目标姿态 R_des
+                R_cur = grasp_pose.slerp_rotation(R0, R_des, s)
+                data.ctrl[:7] = solve_ik(model, data, target, R_des=R_cur)
             elif kind == "grip":
                 data.ctrl[7] = g0 + s * (float(arg) - g0)
 
             mujoco.mj_step(model, data)
+
+        if watch is not None:
+            watch.observe(PHASES[phase_i][0], phase_i, data)
 
         # 窗口左上角显示当前阶段
         try:
@@ -375,6 +405,9 @@ def run_loop(model, data, viewer):
         if isinstance(viewer, _NullViewer) and phase_i == len(PHASES) - 1 \
                 and data.time - t_start >= 1.0:
             viewer.closed = True
+
+    if watch is not None:
+        watch.report()
 
 
 def main():

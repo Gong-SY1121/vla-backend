@@ -96,10 +96,16 @@ def test_grasp_orientation_orthonormal_and_down():
         assert np.allclose(R @ R.T, np.eye(3), atol=1e-9)
         assert abs(np.linalg.det(R) - 1.0) < 1e-9
         assert np.allclose(R[:, 2], [0, 0, -1], atol=1e-9)
-    # 开合方向沿 yaw：第 0 列 z 分量为 0，且 x/y 分量 = (cos, sin)
+    # yaw=0 时必须恰好等于 pick_live.R_DES（两指沿世界 y 开合、指尖朝下）：
+    # 这样 R_DES ↔ R(yaw) 只是绕 z 轴转 yaw，姿态插值不会多转 180°。
+    R_des = np.array([[-1.0, 0.0, 0.0],
+                      [0.0, 1.0, 0.0],
+                      [0.0, 0.0, -1.0]])
+    assert np.allclose(gp.grasp_orientation(0.0), R_des, atol=1e-9)
+    # 手指开合方向（第 1 列）沿 yaw+90°：z 分量为 0，x/y 分量 = (-sin, cos)
     R = gp.grasp_orientation(math.radians(30))
-    assert abs(R[2, 0]) < 1e-9
-    assert np.allclose(R[:2, 0], [math.cos(math.radians(30)), math.sin(math.radians(30))],
+    assert abs(R[2, 1]) < 1e-9
+    assert np.allclose(R[:2, 1], [-math.sin(math.radians(30)), math.cos(math.radians(30))],
                        atol=1e-9)
 
 
@@ -132,7 +138,7 @@ def test_from_detection():
 
 
 def test_from_detection_rotated():
-    # 方块转了 30°：位姿的「两指开合方向」（R 的第 0 列）应跟着转到 30°
+    # 方块转了 30°：位姿的「两指开合方向」（R 的第 1 列）应跟着转到 yaw+90°
     yaw_true = math.radians(30)
     pts2 = _square_top((0.40, 0.0), yaw_true)
     top_pts = np.column_stack([pts2, np.full(pts2.shape[0], 0.044)])
@@ -140,7 +146,38 @@ def test_from_detection_rotated():
     _, R, yaw, rel = gp.from_detection(d)
     assert rel
     assert abs(yaw - yaw_true) < math.radians(1.0), math.degrees(yaw)
-    assert np.allclose(R[:2, 0], [math.cos(yaw_true), math.sin(yaw_true)], atol=0.02)
+    assert np.allclose(R[:2, 1], [-math.sin(yaw_true), math.cos(yaw_true)], atol=0.02)
+
+
+def test_slerp_endpoints_and_orthonormal():
+    R0 = gp.grasp_orientation(0.0)
+    R1 = gp.grasp_orientation(math.radians(40))
+    assert np.allclose(gp.slerp_rotation(R0, R1, 0.0), R0, atol=1e-9)
+    assert np.allclose(gp.slerp_rotation(R0, R1, 1.0), R1, atol=1e-9)
+    Rm = gp.slerp_rotation(R0, R1, 0.5)
+    assert np.allclose(Rm @ Rm.T, np.eye(3), atol=1e-9)
+    assert abs(np.linalg.det(Rm) - 1.0) < 1e-9
+
+
+def test_slerp_half_way_is_half_angle():
+    # yaw 0° → 40° 的中点是 20°，且指尖方向全程不变（只绕 z 转）
+    R0 = gp.grasp_orientation(0.0)
+    R1 = gp.grasp_orientation(math.radians(40))
+    Rm = gp.slerp_rotation(R0, R1, 0.5)
+    yaw_m = math.atan2(-Rm[0, 1], Rm[1, 1])
+    assert abs(yaw_m - math.radians(20)) < math.radians(0.5), math.degrees(yaw_m)
+    assert np.allclose(Rm[:, 2], [0, 0, -1], atol=1e-9)
+
+
+def test_slerp_constant_and_shortest_arc():
+    R = gp.grasp_orientation(math.radians(25))
+    assert np.allclose(gp.slerp_rotation(R, R, 0.3), R, atol=1e-9)
+    # -40° → +40° 也应走 80° 的最短弧（中点落在 0° 附近），而不是绕到 140°
+    Ra = gp.grasp_orientation(math.radians(-40))
+    Rb = gp.grasp_orientation(math.radians(40))
+    Rm = gp.slerp_rotation(Ra, Rb, 0.5)
+    yaw_m = math.atan2(-Rm[0, 1], Rm[1, 1])
+    assert abs(yaw_m) < math.radians(0.5), math.degrees(yaw_m)
 
 
 def _main():
