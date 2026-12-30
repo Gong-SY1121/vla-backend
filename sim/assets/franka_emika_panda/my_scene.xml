@@ -32,24 +32,26 @@
     <geom name="leg4" pos=" 0.38  0.52 -0.40" size="0.025 0.025 0.38" type="box" material="leg_mat"/>
 
     <!-- 彩色小方块：全部摆在桌面上(z=0.022 是方块半高，正好落在桌面 z=0)，且都在 x<0.44 的可达区内 -->
+    <!-- 默认就带水平旋转（quat = 绕 z 轴转 yaw）：red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°，
+         这样默认场景就能看出 6-DoF 抓取时夹爪两指跟着方块转角走 -->
     <!-- 全部带 free joint：会被重力、接触影响，夹爪才抓得动 -->
-    <body name="cube_red" pos="0.40 0.00 0.022">
+    <body name="cube_red" pos="0.40 0.00 0.022" quat="0.9659 0 0 0.2588">
       <joint type="free"/>
       <geom type="box" size="0.022 0.022 0.022" material="c_red"/>
     </body>
-    <body name="cube_blue" pos="0.37 0.18 0.022">
+    <body name="cube_blue" pos="0.37 0.18 0.022" quat="0.9848 0 0 0.1736">
       <joint type="free"/>
       <geom type="box" size="0.022 0.022 0.022" material="c_blue"/>
     </body>
-    <body name="cube_green" pos="0.37 -0.18 0.022">
+    <body name="cube_green" pos="0.37 -0.18 0.022" quat="0.9239 0 0 0.3827">
       <joint type="free"/>
       <geom type="box" size="0.022 0.022 0.022" material="c_green"/>
     </body>
-    <body name="cube_cyan" pos="0.37 0.34 0.022">
+    <body name="cube_cyan" pos="0.37 0.34 0.022" quat="0.9848 0 0 -0.1736">
       <joint type="free"/>
       <geom type="box" size="0.022 0.022 0.022" material="c_cyan"/>
     </body>
-    <body name="cube_purple" pos="0.37 -0.34 0.022">
+    <body name="cube_purple" pos="0.37 -0.34 0.022" quat="0.9537 0 0 0.3007">
       <joint type="free"/>
       <geom type="box" size="0.022 0.022 0.022" material="c_purple"/>
     </body>

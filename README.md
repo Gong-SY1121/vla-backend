@@ -350,7 +350,7 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 
 - **yaw（水平朝向角）**：用**最小外接矩形**——在 [0°, 90°) 扫方向角 θ，把顶面点云转到以 θ 为轴的坐标里算轴对齐外接矩形面积，面积最小时的 θ 就是方块一条边的方向；正方形 90° 对称，角度归一化到 (−45°, 45°]。可靠性看面积比（最小/最大）：正方形 ≈ 0.5（<0.85 判可靠），圆形 ≈ 1（不可靠 → yaw 退回 0）。
   踩过的坑：最早用 PCA 主成分方向估 yaw——**真实顶面点云是均匀填充的 44×44mm 正方形，协方差矩阵各向同性（两个特征值相等）**，PCA 主方向完全由噪声决定（实测 0/15/30/45° 全估错）；换成最小外接矩形后 4 组全对（误差 <1°）。
-- **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 2 列两指开合方向 `(-sin yaw, cos yaw, 0)`，第 1 列正交补。yaw=0 时恰好等于 `pick_live.R_DES`，所以任意 yaw 的姿态都只是 `R_DES` 绕 z 转一个角（姿态插值走最短弧，不会凭空多转 180°）。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
+- **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 2 列两指开合方向 `(-sin yaw, cos yaw, 0)`，第 1 列正交补。yaw=0 时恰好等于 `pick_live.R_DES`，所以任意 yaw 的姿态都只是 `R_DES` 绕 z 转一个角（姿态插值走最短弧，不会凭空多转 180°）。默认场景的方块带 20°~45° 的 yaw（见下），因此每次抓取都能看到夹爪转向对齐。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
 
 `pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」（抓取点仍是物体中心 + 8mm，与旧版一致），`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪的指尖仍朝下，但**两指开合方向会跟着方块朝向转**。
 
@@ -359,15 +359,14 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 - **B**：抓取前先升到高空安全高度 `SAFE_H = 0.20m`（`伸向 <颜色> 上方（高空转向）`），**姿态转向只在 0.20m 高空完成**，再 `垂直下降`（1.4s）到抓取点；搬运/放下同样在 0.20m 高度水平移动。阶段间水平移动时夹爪与桌面方块始终保持 ≥0.15m 间隙。
 - **擦碰监测**：`SIM_WATCH=1` 开启（`collision_watch.py`），每帧检查「非当前搬运目标的方块单帧位移 > 3mm」和「与夹爪/手臂 geom 接触」，结束时打印汇总；阈值可用 `SIM_WATCH_MM` 调。
 
-**默认场景里看不出差别**（`my_scene.xml` 六个方块全是正摆，yaw=0，此时新姿态与旧版 `R_DES` 等价）。要看效果跑旋转方块场景：
+**默认场景就带旋转角度**：`my_scene.xml` 六块方块各自绕 z 轴转了一个 yaw——red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°（`my_scene_yaw.xml` 保留为内容相同的兼容别名）。所以直接跑默认场景就能看到夹爪两指跟着方块转角走：
 
 ```bash
-SIM_MODEL=sim/assets/franka_emika_panda/my_scene_yaw.xml bash sim/scripts/pick_live.sh
-# red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°
+bash sim/scripts/pick_live.sh
 # 终端会打印每块 抓取位姿 pos 与 yaw，夹爪两指会跟着方块角度转去抓
 
-# 带擦碰监测跑（旋转场景；结束时看 [擦碰监测] 通过/发现）
-SIM_WATCH=1 SIM_MODEL=sim/assets/franka_emika_panda/my_scene_yaw.xml bash sim/scripts/pick_live.sh
+# 带擦碰监测跑（结束时看 [擦碰监测] 通过/发现）
+SIM_WATCH=1 bash sim/scripts/pick_live.sh
 python tests/test_grasp_pose.py     # 16 个纯 numpy 用例（yaw + 姿态 + slerp 插值）
 python tests/test_collision_watch.py # 7 个纯 numpy 用例（擦碰监测逻辑）
 ```

@@ -32,7 +32,7 @@ SIM_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SIM_DIR)
 OUT_DIR = os.path.join(PROJECT_ROOT, "outputs")      # 生成的图片统一放这里
 os.makedirs(OUT_DIR, exist_ok=True)
-# 默认场景 my_scene.xml；设环境变量 SIM_MODEL 可换场景（如 my_scene_yaw.xml 旋转方块）。
+# 默认场景 my_scene.xml（方块自带 yaw 旋转）；设环境变量 SIM_MODEL 可换场景（my_scene_yaw.xml 是兼容别名）。
 # 相对路径依次按 当前目录 / 项目根 / sim 目录 去找，避免 cd 到 sim 后对不上。
 def _resolve_model():
     m = os.environ.get("SIM_MODEL", "").strip()
