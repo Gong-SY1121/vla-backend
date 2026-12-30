@@ -124,7 +124,14 @@ class CollisionWatch:
 
 
 def _default_name_of(model):
-    """默认 body 名查询：用 mujoco 的 mj_id2name（没有 mujoco 的 mock 测试可传自定义 name_of）。"""
+    """默认 body 名查询：优先 model.body(i).name，其次 mujoco.mj_id2name
+    （没有 mujoco 的 mock 测试可传自定义 name_of）。"""
+    try:
+        n = model.body(0).name            # 试一下这个接口在当前 mujoco 版本可用
+        if isinstance(n, str):
+            return lambda i: model.body(int(i)).name or ""
+    except Exception:
+        pass
     try:
         import mujoco
         return lambda i: mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, int(i)) or ""

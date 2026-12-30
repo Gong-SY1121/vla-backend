@@ -283,6 +283,9 @@ def _make_watch(model, data):
         from collision_watch import CollisionWatch
         mm = float(os.environ.get("SIM_WATCH_MM", "3.0"))
         watch = CollisionWatch(model, data, push_mm=mm)
+        if not watch.cube_body:
+            print("[擦碰监测] 初始化失败：没找到 cube_* body，监测未生效")
+            return None
         print("[擦碰监测] 已开启：非目标方块单帧位移 > %.1f mm 或与夹爪/手臂接触会报警" % mm)
         return watch
     except Exception as exc:
