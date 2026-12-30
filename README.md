@@ -171,6 +171,7 @@ vla-backend/
 ├── eval/                      ===== 板块 A 的评测 =====
 │   ├── eval.py                评测脚本（跑一遍出全部指标）
 │   ├── eval_3d.py             板块 B 的 3D 定位评测（depth 反投影 vs 平面假设，带 PASS/FAIL 验收）
+│   ├── view_3d.py             把 3D 定位的效果画出来（四联图 PNG + 旋转 GIF，写 outputs/）
 │   ├── label_tool.py          标注工具（Gradio :7861）
 │   ├── labels.json            真值（每张图的框，或 "expect": "none"）
 │   ├── images/                测试图 12 张
@@ -178,7 +179,8 @@ vla-backend/
 ├── tests/
 │   ├── test_geometry.py       相机几何 + 深度标定的纯 numpy 单测（11 例，无需 MuJoCo）
 │   └── test_vision_agent.py   单次调用 VisionAgent 的小脚本
-├── outputs/                   运行生成物（look.png 等，已忽略）
+├── docs/figures/              README 引用的结果图（3D 定位效果图）
+├── outputs/                   运行生成物（look.png、look3d_*.png/gif 等，已忽略）
 └── data/                      运行数据（logs/、dump.rdb 等，已忽略）
 ```
 
@@ -302,6 +304,7 @@ v3 的合格命中从 100% 掉到 90.9%，是因为 `10_desk_earphones.jpg` 被�
 ```bash
 source sim/scripts/env.sh
 python eval/eval_3d.py      # 三场景 new vs old + PASS/FAIL 验收，明细写 eval/results_3d.csv，退出码 0/1
+python eval/view_3d.py --scene B --gif   # 出效果图：outputs/look3d_B.png + 旋转 GIF（只跑图可省略 --gif）
 ```
 
 老方法（`old`）= 像素射线打到固定平面 `z=0.044`、高度写死 `0.022`；新方法（`new`）= 每个像素按自己的深度反投影，取顶面点云计算 3D 中心。每场景 6 个方块全部测，单位为毫米：
@@ -313,6 +316,12 @@ python eval/eval_3d.py      # 三场景 new vs old + PASS/FAIL 验收，明细�
 | C 抬高·倾斜（elevation −70°） | **0.9 / 1.3** | 34.6 / 138.8 | 0.0 |
 
 读法：A 场景两种方法一样——方块本来就贴在平面上，平面假设恰好成立；B 场景旧方法 `|dz|` 直接错 60 / 120mm，xy 也被带偏 22mm；C 场景换成斜视相机，旧方法 xy 偏到 69mm。新方法 3 个场景共 18 次测量全部在 **1.3mm 以内**，高度误差全为 0。深度自检同一次运行给出 `scale=1.0000`（MuJoCo 4.1.0 的深度就是米）、桌面残差 rms 0.07mm、`ok=True`。验收门槛写在 `eval_3d.py`：6/6 识别、平均 ≤5mm、最大 ≤10mm、`|dz|` ≤2mm，不达标退出码为 1。
+
+**效果图**（`eval/view_3d.py`，场景 B：红 +60mm、蓝 +120mm；`◯` 新方法、`△` 旧方法、`×` 真值）：
+
+![3D 定位效果图（场景 B）](docs/figures/look3d_B.png)
+
+四联图读法：(a) 相机 RGB 叠检测结果；(b) 每个像素反投影后的**世界系高度**（桌子 0，方块顶面 0.044 / 0.104 / 0.164 m——被抬高的两块直接"长"出来）；(c) 世界系 3D 点云，灰三角是旧方法会放的位置，虚线表示它到真值差了 60 / 120mm；(d) 每块 3D 误差柱状图。倾斜相机（场景 C）的同款图见 `docs/figures/look3d_C.png`。
 
 ---
 
