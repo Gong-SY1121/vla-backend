@@ -1,7 +1,8 @@
 from celery import Celery
-import os
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+# 统一走 app.config：它会加载项目根目录的 .env，
+# 这样单独执行 `celery -A app.celery_app worker` 也能拿到 .env 里的 REDIS_URL。
+from app.config import REDIS_URL
 
 app = Celery("vla_tasks", broker=REDIS_URL, backend=REDIS_URL)
 
