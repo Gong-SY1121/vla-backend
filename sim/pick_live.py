@@ -17,10 +17,12 @@
 import os
 import sys
 import json
+import math
 import time
 import numpy as np
 import look
 import brain
+import grasp_pose
 import mujoco
 # 注意：不在这里 import mujoco.viewer。
 # 它一 import 就会加载 GLFW（弹窗用的库），无窗口模式下懒得碰它，避免 WSLg 图形栈再崩。
@@ -119,10 +121,14 @@ def pinch(model, data):
     return data.xpos[model.body("hand").id] + TIP * z_axis
 
 
-def solve_ik(model, data, target, iters=300, lam=0.02):
+def solve_ik(model, data, target, R_des=None, iters=300, lam=0.02):
     """数值 IK（位置+姿态 6 维阻尼最小二乘）
     只负责算出 7 个关节的目标角，算完把 data.qpos 还原，不改物理状态。
+    R_des 缺省用模块级 R_DES（指尖垂直向下、两指沿 y 开合）；给矩阵则按该姿态抓。
     """
+    if R_des is None:
+        R_des = R_DES
+    R_des = np.asarray(R_des, float).reshape(3, 3)
     q_keep = data.qpos[:7].copy()#保存初始姿态
     target = np.asarray(target, float)
 
@@ -137,7 +143,7 @@ def solve_ik(model, data, target, iters=300, lam=0.02):
         ep = target - p#位置误差
         R = data.xmat[model.body("hand").id].reshape(3, 3)#手掌姿态
 
-        Re = R_DES @ R.T#期望手掌姿态误差
+        Re = R_des @ R.T#期望手掌姿态误差
         er = 0.5 * np.array([Re[2, 1] - Re[1, 2],
                              Re[0, 2] - Re[2, 0],
                              Re[1, 0] - Re[0, 1]])
@@ -171,31 +177,51 @@ def reset_pose(model, data):
 # ---------- 动作序列 ----------
 # 每个阶段：(名字, 时长(秒), 动作类型, 动作参数)
 #   move : 捏合中心从阶段起点平滑移到参数给的绝对坐标
+#          参数可以是 (x,y,z)（姿态沿用默认垂直向下），
+#          或 ((x,y,z), R_des)（同时规定末端姿态，6-DoF）。
 #   grip : 夹爪控制量从阶段起点平滑变到参数值（255=张开，0=合拢）
 #   hold : 保持不动
-def make_phases(tasks):
+# grasps：可选，{颜色: (pos, R_des)} 的抓取位姿表（来自 3D 检测 + grasp_pose）。
+#          没给某颜色时回退到 CUBES 里写死的 x/y、默认垂直向下（旧行为）。
+def make_phases(tasks, grasps=None):
+    grasps = grasps or {}
     phases = [("准备", 0.8, "hold", None)]
     retry_to = {}
     for color, drop in tasks:
-        pick = CUBES[color]
+        # 抓取目标的中心、姿态：优先用 3D 检测给出的 6-DoF 位姿，否则回退写死坐标
+        g = grasps.get(color)
+        if g is not None:
+            pick_center, R_pick = np.asarray(g[0], float), np.asarray(g[1], float).reshape(3, 3)
+        else:
+            pick_center, R_pick = CUBES[color].copy(), R_DES
+        # 预抓/抬升时保持同一姿态，只在竖直方向抬高
+        pre = pick_center + np.array([0.0, 0.0, 0.14])
         start = len(phases)
         phases += [
-            ("伸向 %s 上方" % color, 1.8, "move", pick + np.array([0.0, 0.0, 0.14])),
-            ("垂直下降", 1.0, "move", pick + np.array([0.0, 0.0, 0.008])),
+            ("伸向 %s 上方" % color, 1.8, "move", (pre, R_pick)),
+            ("垂直下降", 1.0, "move", (pick_center.copy(), R_pick)),
             ("合爪", 0.7, "grip", 0.0),
             ("夹稳", 0.5, "hold", None),
             ("检查是否夹住", 0.05, "check", 0.008),
-            ("抬起", 1.4, "move", pick + np.array([0.0, 0.0, 0.20])),
-            ("平移搬运", 1.8, "move", drop + np.array([0.0, 0.0, 0.20])),
-            ("下降放到桌面", 1.0, "move", drop + np.array([0.0, 0.0, 0.00])),
+            ("抬起", 1.4, "move", (pick_center + np.array([0.0, 0.0, 0.20]), R_pick)),
+            ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, 0.20]), R_DES)),
+            ("下降放到桌面", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
             ("松爪", 0.7, "grip", 255.0),
             ("等方块站稳", 0.4, "hold", None),
-            ("把手抬开", 1.0, "move", drop + np.array([0.0, 0.0, 0.20])),
+            ("把手抬开", 1.0, "move", (drop + np.array([0.0, 0.0, 0.20]), R_DES)),
         ]
         for k in range(len(phases) - start):
             retry_to[start + k] = start     # 本任务每一句，抓空都跳回本任务开头
     phases.append(("结束（拖动鼠标看看）", 99999.0, "hold", None))
     return phases, retry_to
+
+
+def _split_move_arg(arg):
+    """把 move 阶段的参数拆成 (target_pos, R_des)。
+    兼容旧写法：arg 是纯 (x,y,z) 时姿态用默认 R_DES。"""
+    if isinstance(arg, tuple) and len(arg) == 2 and np.asarray(arg[1]).size == 9:
+        return np.asarray(arg[0], float), np.asarray(arg[1], float).reshape(3, 3)
+    return np.asarray(arg, float), R_DES
 
 PHASES, RETRY_TO = make_phases(TASKS)
 
@@ -308,8 +334,9 @@ def run_loop(model, data, viewer):
             s = 0.5 - 0.5 * np.cos(np.pi * s)       # 余弦曲线：起停都柔和
 
             if kind == "move":
-                target = p0 + s * (np.asarray(arg, float) - p0)
-                data.ctrl[:7] = solve_ik(model, data, target)
+                target_pos, R_des = _split_move_arg(arg)
+                target = p0 + s * (target_pos - p0)
+                data.ctrl[:7] = solve_ik(model, data, target, R_des=R_des)
             elif kind == "grip":
                 data.ctrl[7] = g0 + s * (float(arg) - g0)
 
@@ -385,6 +412,21 @@ def main():
         print("先拍一张俯视照片，再让大脑想想要怎么干…")
         found, photo, Xw, Yw = brain.look_only(model, data)
 
+        # 3D 检测 + 6-DoF 抓取位姿：再拍一帧拿顶面点云，估 yaw、构造抓取姿态
+        grasps = {}
+        try:
+            _found_v, _img_v, _frame = look.see(model, data)
+            _det = look.detect_verbose(_frame["rgb"], _frame["depth"], _frame["cam"])
+            for _c, _d in _det.items():
+                _pos, _R, _yaw, _rel = grasp_pose.from_detection(_d)
+                grasps[_c] = (_pos, _R)
+                print("   %-7s 抓取位姿 pos=(%.3f,%.3f,%.3f) yaw=%.1f°%s"
+                      % (_c, _pos[0], _pos[1], _pos[2], math.degrees(_yaw),
+                         "" if _rel else "（yaw 不可靠，退化）"))
+        except Exception as exc:
+            print("   6-DoF 抓取位姿计算失败（%s），回退默认垂直向下" % exc)
+            grasps = {}
+
         if photo is not None:
             from PIL import Image
             photo_path = os.path.join(OUT_DIR, "look.png")
@@ -417,7 +459,7 @@ def main():
             print("没拿到新任务，沿用写死的任务表：")
         for color, dst in TASKS:
             print("   搬 %-7s → 放到 (%.3f, %.3f)" % (color, dst[0], dst[1]))
-        PHASES, RETRY_TO = make_phases(TASKS)   # 坐标、任务都定了，重新生成剧本
+        PHASES, RETRY_TO = make_phases(TASKS, grasps)   # 坐标、任务、6-DoF 抓取位姿都定了，重新生成剧本
 
         # 把任务表写进状态文件，网页上就能看到"要搬哪几块、放到哪"
         set_status(state="running", stage="准备", progress=0.0, message="",

@@ -162,9 +162,10 @@ vla-backend/
 ├── sim/                       ===== 板块 B：MuJoCo 仿真 =====
 │   ├── brain.py               看照片 + 听指令 → 决定搬哪块、放哪
 │   ├── look.py                离屏拍照 + 深度反投影 + 认方块 3D 位置
+│   ├── grasp_pose.py          从顶面点云估 yaw、构造 6-DoF 抓取位姿（纯 numpy）
 │   ├── depth.py               离屏 RGB-D 渲染 + 深度单位自检（米 / 归一化自动识别）
 │   ├── geometry.py            针孔相机模型（投影 / 反投影 / 平面兜底，纯 numpy）
-│   ├── pick_live.py           实时窗口执行搬运（自写 IK + 抓取检测 + 重试）
+│   ├── pick_live.py           实时窗口执行搬运（自写 IK + 6-DoF 抓取位姿 + 抓取检测 + 重试）
 │   ├── view_live.py           实时窗口看 3D 定位效果（可拖动旋转；--play 动态掉落演示）
 │   ├── egl_patch.py           WSL 无显卡时的 Mesa 软件渲染补丁
 │   ├── scripts/               env.sh / open.sh / pick_live.sh / view_live.sh
@@ -338,6 +339,20 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 
 四联图读法：(a) 相机 RGB 叠检测结果；(b) 每个像素反投影后的**世界系高度**（桌子 0，方块顶面 0.044 / 0.104 / 0.164 m——被抬高的两块直接"长"出来）；(c) 世界系 3D 点云，灰三角是旧方法会放的位置，虚线表示它到真值差了 60 / 120mm；(d) 每块 3D 误差柱状图。倾斜相机（场景 C）的同款图见 `docs/figures/look3d_C.png`。
 
+### 6-DoF 抓取位姿（板块 B，`sim/grasp_pose.py`）
+
+从「能看见 3D」到「能据此去抓 3D 里的东西」。`grasp_pose.py` 从 `look.detect_verbose` 给出的顶面点云里再算两件事：
+
+- **yaw（水平主朝向角）**：把顶面点云投影到水平面，做协方差矩阵的主成分分析，最大特征值的方向就是方块一条边的方向；方块是正方形、90° 旋转对称，角度归一化到 (−45°, 45°]。当点云接近圆形/杂乱（主、次特征值比 <1.5）时判 `reliable=False`，yaw 退化为 0。
+- **6-DoF 抓取位姿 (pos, R_des)**：`pos` 是夹爪捏合中心（物体 3D 中心），`R_des` 的列依次是 palm 的 x / y / z 轴在世界系的分量——第 3 列指尖方向固定朝下 `(0,0,-1)`，第 1 列两指开合方向沿 yaw，第 2 列正交补。与 `pick_live.pinch` / `solve_ik` 的姿态误差约定完全一致。
+
+`pick_live.py` 接入后：拍照检测出方块 → `grasp_pose.from_detection` 算出每块的 `(pos, R_des)` → `make_phases` 用这套位姿替代原来的「x/y + 写死 z 经验值」，`solve_ik` 新增 `R_des` 参数按目标姿态抓。夹爪不再永远垂直向下，会跟着方块的朝向转；预抓 / 抬升保持同一姿态、只沿世界 +z 抬高。
+
+```bash
+python tests/test_grasp_pose.py   # 9 个纯 numpy 用例（yaw 估计/姿态正交/预抓高度/兼容性，Windows 也能跑）
+bash sim/scripts/pick_live.sh     # 实际抓取：终端会打印每块的抓取位姿 pos 与 yaw
+```
+
 ---
 
 ## 6. 设计要点（踩过的坑）
@@ -375,7 +390,7 @@ bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 
 ## 8. 后续方向
 
-- **从「输出抓取点」到「输出动作」**：让 VLA 直接生成末端执行器位姿 / 轨迹，而不是只给一个像素点再交给手写剧本
+- **从「输出抓取点」到「输出动作」**：让 VLA 直接生成末端执行器位姿 / 轨迹，而不是只给一个像素点再交给手写剧本（已前进一步：抓取已从「x/y + 写死 z」升级为 3D 检测 + yaw 估出的 6-DoF 位姿；下一步是让模型直接输出位姿/轨迹，替换手写任务表）
 - **深度 + 手眼标定 + 真机闭环**：把 `pick_live.py` 的执行层接到实机（或 ROS2），完成 Sim-to-Real
 - **扩充评测集并做分区评测**：多目标、遮挡、杂乱桌面；按目标位置（中心 / 边缘）、物体尺寸、是否遮挡分层报告，再对比不同模型/提示词
 - **用策略/学习替代手写状态机与 IK 剧本**
