@@ -10,17 +10,21 @@ MuJoCo 窗口，由你自己拖动视角看——红方块悬空 60mm、蓝方�
 → 旧方法错，错多少看终端打印的 old |d| mm。
 
 用法（WSL，项目根目录）：
-    bash sim/scripts/view_live.sh                 # 推荐：自动配好渲染环境，默认场景 B
+    bash sim/scripts/view_live.sh                 # 推荐：自动配好渲染环境，默认场景 B（静态）
+    bash sim/scripts/view_live.sh --play          # 动态：方块真的掉下来，GT 绿点跟着走，循环重演
     bash sim/scripts/view_live.sh --scene A       # 全部在桌面
     bash sim/scripts/view_live.sh --scene C       # 抬高 + 倾斜相机检测
     bash sim/scripts/view_live.sh --lift red=0.10 # 自定义抬高（米），可写多个
     # 或者先 source sim/scripts/env.sh，再 python sim/view_live.py [同上参数]
 
 窗口里：左键拖动旋转、右键平移、滚轮缩放；关窗口或 Ctrl+C 退出。
-注意：
-  - 这是静态展示（只显示那一帧的检测结果），不要点窗口上的 ▶ 运行，
+静态模式（默认）：只显示拍照那一帧的检测结果，不要点窗口上的 ▶ 运行，
     否则悬空的方块会掉到桌上，标记就和方块对不上了；
-  - 只在 WSL 终端里手动运行——网页/后端触发弹窗会把 WSLg 带崩（见 pick_live.py）。
+动态模式（--play）：自动循环播放 —— 先静止 ~1.6s 看清标记，再放开重力
+    （慢动作）让悬空方块真的掉到桌上弹几下：白盘 / 橙球留在"拍照那一刻"的
+    位置不动，绿点（真值）每帧贴着方块走；方块停稳后复位、重新拍一帧再检测，
+    所以整轮可以一直循环看。
+注意：只在 WSL 终端里手动运行——网页/后端触发弹窗会把 WSLg 带崩（见 pick_live.py）。
 """
 import argparse
 import os
@@ -58,6 +62,17 @@ GT_R = 0.0040                     # 绿点半径
 # 窗口左上角的英文说明（MuJoCo 界面字体没有中文字形，文字只用 ASCII）
 TEXT_LEFT = "white disk = new 3D (depth unprojection) | orange = old (flat plane) | green = GT"
 TEXT_RIGHT = "static view: drag to rotate, don't press Run"
+
+# ---------- 动态演示（--play）参数 ----------
+HOLD_S = 1.6          # 每轮先静止这么久（看清检测标记）
+SETTLE_S = 0.8        # 方块停稳后再停这么久就复位重演
+MAX_FALL_S = 2.0      # 掉落阶段最多演这么久（物理时间，秒）
+N_SUB = 4             # 每帧推进几个物理步（dt=2ms → 8ms/帧，约 4 倍慢动作）
+FPS = 60              # 目标帧率
+
+TEXT_PLAY_HOLD = "play: frozen at the photo frame - markers = the 3D detection at this instant"
+TEXT_PLAY_FALL = "play: gravity ON (slow motion) - green/GT follows the cubes, white/orange stay"
+TEXT_PLAY_REST = "play: cubes landed - white/orange still mark where the photo was taken"
 
 
 # ---------- 场景：摆方块、拍图、检测 ----------
@@ -135,10 +150,12 @@ def _geom(scn, gtype, size, pos, rgba):
     scn.ngeom += 1
 
 
-def add_markers(scn, info, show_old=True, show_gt=True):
+def add_markers(scn, info, show_old=True, show_gt=True, gt_live=None):
     """白盘贴在检出顶面；橙球放在旧方法以为的顶面；绿点放在真值顶面。
 
     高度上错开 1~2mm，让三种标记叠在一起时也都能看到（绿点在最上、橙色次之）。
+    gt_live：动态模式下传入「当前时刻绿点该在的位置 {颜色: (x,y,z)}」，
+             绿点就会跟着物理里的方块走；None 就用 info["gt"]（拍照帧的真值）。
     """
     for color in look.HUES:
         d = info["det"].get(color)
@@ -155,10 +172,59 @@ def add_markers(scn, info, show_old=True, show_gt=True):
             _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE,
                   (OLD_R,) * 3, (o[0], o[1], look.CUBE_TOP_Z + 0.0024), ORANGE)
         # 绿点：真值（方块中心）投影到顶面
-        if show_gt and color in info["gt"]:
-            g = info["gt"][color]
-            _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE,
-                  (GT_R,) * 3, (g[0], g[1], g[2] + look.CUBE_HALF + 0.0034), GREEN)
+        if show_gt:
+            if gt_live is not None and color in gt_live:
+                gpos = gt_live[color]
+            elif color in info["gt"]:
+                g = info["gt"][color]
+                gpos = (g[0], g[1], g[2] + look.CUBE_HALF + 0.0034)
+            else:
+                gpos = None
+            if gpos is not None:
+                _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE,
+                      (GT_R,) * 3, gpos, GREEN)
+
+
+# ---------- 动态演示：方块真的掉下来，标记跟着走 ----------
+def live_gt(model, data):
+    """当前时刻每个方块「顶面中心上方 3.4mm」的点（绿点要贴的位置），
+    跟着方块一起掉、一起转（用方块本体系的 z 轴，翻了也贴在朝上的那一面）。"""
+    out = {}
+    for color in look.HUES:
+        bid = model.body("cube_" + color).id
+        R = data.xmat[bid].reshape(3, 3)
+        out[color] = np.array(data.xpos[bid], float) + (look.CUBE_HALF + 0.0034) * R[:, 2]
+    return out
+
+
+def cubes_calm(model, data, vmax=0.01, wmax=0.05):
+    """所有方块（free joint）是否已经基本静止（线速度 < 1cm/s、角速度 < 0.05rad/s）"""
+    for color in look.HUES:
+        bid = model.body("cube_" + color).id
+        if model.body_jntnum[bid] == 0:
+            continue
+        jid = model.body_jntadr[bid]
+        if model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
+            continue
+        adr = model.jnt_dofadr[jid]
+        if np.linalg.norm(data.qvel[adr:adr + 3]) > vmax:
+            return False
+        if np.linalg.norm(data.qvel[adr + 3:adr + 6]) > wmax:
+            return False
+    return True
+
+
+def draw_frame(viewer, info, show_old, show_gt, gt_live, text):
+    """在窗口锁内重画全部标记 + 设文字（静态和动态每帧都用它）"""
+    with viewer.lock():
+        scn = viewer.user_scn
+        if scn is not None:
+            scn.ngeom = 0
+            add_markers(scn, info, show_old=show_old, show_gt=show_gt, gt_live=gt_live)
+    try:
+        viewer.set_texts((None, None, TEXT_LEFT, text))
+    except Exception:
+        pass
 
 
 # ---------- 终端汇总 ----------
@@ -192,7 +258,48 @@ def print_summary(info, title):
 
 
 # ---------- 实时窗口 ----------
-def run_viewer(model, data, info, show_old=True, show_gt=True):
+def _play_loop(viewer, model, data, info, show_old, show_gt, replay):
+    """动态演示的一轮循环：hold（静止看清标记）→ fall（开重力，慢动作掉落）
+    → rest（停稳）→ replay（复位 + 重新拍一帧重新检测）→ 回到 hold"""
+    state = "hold"
+    t_state = time.perf_counter()
+    t_fall0 = data.time
+    while viewer.is_running():
+        frame_t0 = time.perf_counter()
+
+        if state == "hold":
+            if frame_t0 - t_state >= HOLD_S:
+                state = "fall"
+                t_fall0 = data.time
+        elif state == "fall":
+            for _ in range(N_SUB):
+                mujoco.mj_step(model, data)
+            fell = data.time - t_fall0
+            if fell < 0:                   # 用户在窗口里点了 Reset：data.time 归零，重新计时
+                t_fall0 = data.time
+                fell = 0.0
+            if (fell >= 0.35 and cubes_calm(model, data)) or fell >= MAX_FALL_S:
+                state = "rest"
+                t_state = time.perf_counter()
+        else:                              # rest
+            if frame_t0 - t_state >= SETTLE_S:
+                info = replay()            # 复位方块 + 重新拍一帧重新检测
+                state = "hold"
+                t_state = time.perf_counter()
+
+        text = {"hold": TEXT_PLAY_HOLD, "fall": TEXT_PLAY_FALL,
+                "rest": TEXT_PLAY_REST}[state]
+        draw_frame(viewer, info, show_old, show_gt, live_gt(model, data), text)
+        viewer.sync()
+
+        rest = 1.0 / FPS - (time.perf_counter() - frame_t0)
+        if rest > 0:
+            time.sleep(rest)
+    return info
+
+
+def run_viewer(model, data, info, show_old=True, show_gt=True, replay=None):
+    """replay=None：静态展示（只显示拍照帧）；replay=回调：动态演示（掉落 + 循环）。"""
     import mujoco.viewer as mv
     try:
         viewer = mv.launch_passive(model, data)
@@ -208,19 +315,14 @@ def run_viewer(model, data, info, show_old=True, show_gt=True):
     viewer.cam.elevation = -28
 
     with viewer:
-        while viewer.is_running():
-            # 每帧重画标记：被动窗口不会自己维护 user_scn，需要先清零再重加
-            with viewer.lock():
-                scn = viewer.user_scn
-                if scn is not None:
-                    scn.ngeom = 0
-                    add_markers(scn, info, show_old=show_old, show_gt=show_gt)
-            try:
-                viewer.set_texts((None, None, TEXT_LEFT, TEXT_RIGHT))
-            except Exception:
-                pass
-            viewer.sync()
-            time.sleep(1.0 / 30.0)
+        if replay is None:
+            while viewer.is_running():
+                # 每帧重画标记：被动窗口不会自己维护 user_scn，需要先清零再重加
+                draw_frame(viewer, info, show_old, show_gt, None, TEXT_RIGHT)
+                viewer.sync()
+                time.sleep(1.0 / 30.0)
+        else:
+            info = _play_loop(viewer, model, data, info, show_old, show_gt, replay)
     return True
 
 
@@ -232,6 +334,9 @@ def main():
                     help="自定义抬高（米），如 --lift red=0.06 blue=0.12；给了就覆盖场景自带")
     ap.add_argument("--no-old", action="store_true", help="不画旧方法（橙色小球）")
     ap.add_argument("--no-gt", action="store_true", help="不画真值（绿色小点）")
+    ap.add_argument("--play", action="store_true",
+                    help="动态演示：悬空方块受重力掉到桌上（慢动作），绿点跟着方块走，"
+                         "白盘/橙球留在拍照帧，停稳后复位重拍、循环播放")
     args = ap.parse_args()
 
     title, cam_cfg, base_lift = SCENES[args.scene]
@@ -244,12 +349,26 @@ def main():
     P.reset_pose(model, data)                 # 手臂摆回 HOME（方块仍是抬高的）
     print_summary(info, title)
     print("窗口标记：白圆盘 = 深度反投影检出（new）；橙球 = 旧方法平面假设；绿点 = 真值")
-    print("左键拖动旋转 / 右键平移 / 滚轮缩放；这是静态展示，别点 ▶ 运行（悬空方块会掉）")
+    print("左键拖动旋转 / 右键平移 / 滚轮缩放")
+
+    replay = None
+    if args.play:
+        def replay():
+            inf = analyse(model, data, cam_cfg, lift)   # 复位 + 重新拍 + 重新检测
+            P.reset_pose(model, data)                   # 手臂摆回 HOME
+            return inf
+        print("动态模式：先停 %.1f 秒看清标记，再开重力（慢动作）让方块掉到桌上；"
+              "绿点跟着方块走，白盘/橙球留在拍照帧，停稳后复位重拍，循环播放"
+              % HOLD_S)
+    else:
+        print("这是静态展示，别点 ▶ 运行（悬空方块会掉）；想看动态加 --play")
+
     sys.stdout.flush()
 
     try:
         ok = run_viewer(model, data, info,
-                        show_old=not args.no_old, show_gt=not args.no_gt)
+                        show_old=not args.no_old, show_gt=not args.no_gt,
+                        replay=replay)
     except KeyboardInterrupt:
         ok = True
     return 0 if ok else 1

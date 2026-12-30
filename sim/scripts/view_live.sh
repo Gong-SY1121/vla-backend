@@ -2,7 +2,8 @@
 # view_live.sh —— 在 MuJoCo 实时窗口里看 3D 定位效果（可鼠标拖动旋转）
 #
 # 用法（在项目根目录）：
-#   bash sim/scripts/view_live.sh                  # 默认场景 B：红 +60mm、蓝 +120mm
+#   bash sim/scripts/view_live.sh                  # 默认场景 B：红 +60mm、蓝 +120mm（静态）
+#   bash sim/scripts/view_live.sh --play           # 动态：方块掉到桌上、绿点跟随、自动循环
 #   bash sim/scripts/view_live.sh --scene A        # 全部在桌面
 #   bash sim/scripts/view_live.sh --scene C        # 抬高 + 倾斜检测
 #   bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）

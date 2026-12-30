@@ -165,7 +165,7 @@ vla-backend/
 │   ├── depth.py               离屏 RGB-D 渲染 + 深度单位自检（米 / 归一化自动识别）
 │   ├── geometry.py            针孔相机模型（投影 / 反投影 / 平面兜底，纯 numpy）
 │   ├── pick_live.py           实时窗口执行搬运（自写 IK + 抓取检测 + 重试）
-│   ├── view_live.py           实时窗口看 3D 定位效果（标记叠在方块上，可拖动旋转）
+│   ├── view_live.py           实时窗口看 3D 定位效果（可拖动旋转；--play 动态掉落演示）
 │   ├── egl_patch.py           WSL 无显卡时的 Mesa 软件渲染补丁
 │   ├── scripts/               env.sh / open.sh / pick_live.sh / view_live.sh
 │   └── assets/franka_emika_panda/   机械臂与场景模型（MuJoCo Menagerie）
@@ -311,13 +311,16 @@ python eval/view_3d.py --scene B --gif   # 出效果图：outputs/look3d_B.png +
 **交互式查看**（在 MuJoCo 实时窗口里自己拖着看）：
 
 ```bash
-bash sim/scripts/view_live.sh                  # 默认场景 B：红悬空 60mm、蓝悬空 120mm
+bash sim/scripts/view_live.sh                  # 默认场景 B：红悬空 60mm、蓝悬空 120mm（静态）
+bash sim/scripts/view_live.sh --play           # 动态：方块受重力掉到桌上（慢动作），绿点跟随，循环重演
 bash sim/scripts/view_live.sh --scene A        # 全部在桌面（对照）
 bash sim/scripts/view_live.sh --lift red=0.10  # 自定义抬高（米）
 # 或者先 source sim/scripts/env.sh，再 python sim/view_live.py [同上参数]
 ```
 
-窗口里每个方块顶上叠三种标记：**白圆盘** = 深度反投影检出（new）、**橙小球** = 旧方法（平面假设）以为的位置、**绿小点** = 真值（方块中心投影到顶面）。左键拖动旋转、右键平移、滚轮缩放；终端同时打印每块的 new / old 误差表。说明：只在 WSL 终端手动运行（网页/后端触发弹窗会崩 WSLg，见 `pick_live.py`）；这是静态展示，别点窗口上的 ▶ 运行，否则悬空方块会掉下来。
+窗口里每个方块顶上叠三种标记：**白圆盘** = 深度反投影检出（new）、**橙小球** = 旧方法（平面假设）以为的位置、**绿小点** = 真值（方块中心投影到顶面）。左键拖动旋转、右键平移、滚轮缩放；终端同时打印每块的 new / old 误差表。说明：只在 WSL 终端手动运行（网页/后端触发弹窗会崩 WSLg，见 `pick_live.py`）；静态模式下别点窗口上的 ▶ 运行，否则悬空方块会掉下来。
+
+`--play` 动态演示每轮循环四步：静止 1.6 s（看清标记）→ 开重力、慢动作（每帧 4 个 2 ms 物理步）让方块真的掉到桌上弹几下 → 方块停稳后停 0.8 s → 复位并重新拍一帧重新检测，再回到第一步。掉落过程中**白盘 / 橙球固定在拍照帧的位置**，**绿点每帧贴着当前方块顶面走**——一眼看清「3D 检测只在拍照那一瞬成立、但用的是真实深度而不是平面假设」。想看机械臂真的去抓，用 `bash sim/scripts/pick_live.sh`（动态抓取，抓取目标 x/y/z 也来自 `look.detect` 的 3D 检测）。
 
 老方法（`old`）= 像素射线打到固定平面 `z=0.044`、高度写死 `0.022`；新方法（`new`）= 每个像素按自己的深度反投影，取顶面点云计算 3D 中心。每场景 6 个方块全部测，单位为毫米：
 
