@@ -161,7 +161,8 @@ vla-backend/
 ├── web/
 │   └── frontend.py            Gradio 界面（板块 A 抓取 + 板块 B 仿真）
 ├── sim/                       ===== 板块 B：MuJoCo 仿真 =====
-│   ├── brain.py               看照片 + 听指令 → 决定搬哪块、放哪
+│   ├── brain.py               看照片 + 听指令 → 决定搬哪块、放哪（可带会话记忆上下文）
+│   ├── sim_memory.py          会话记忆：历史指令 / 上次位置 / 代词「它」解析（纯 Python）
 │   ├── look.py                离屏拍照 + 深度反投影 + 认方块 3D 位置
 │   ├── grasp_pose.py          从顶面点云估 yaw、构造 6-DoF 抓取位姿（纯 numpy）
 │   ├── depth.py               离屏 RGB-D 渲染 + 深度单位自检（米 / 归一化自动识别）
@@ -185,6 +186,7 @@ vla-backend/
 │   ├── test_grasp_pose.py     6-DoF 抓取位姿 + yaw + 姿态插值的纯 numpy 单测（16 例）
 │   ├── test_collision_watch.py 擦碰监测逻辑的纯 numpy 单测（7 例）
 │   ├── test_stack.py          叠放任务换算 + 叠放落点高度的 mock 单测（11 例）
+│   ├── test_session.py        会话记忆 + 连续指令 + 多句主循环的 mock 单测（10 例）
 │   └── test_vision_agent.py   单次调用 VisionAgent 的小脚本
 ├── docs/figures/              README 引用的结果图（3D 定位效果图）
 ├── outputs/                   运行生成物（look.png、look3d_*.png/gif 等，已忽略）
@@ -389,6 +391,30 @@ python tests/test_stack.py            # 11 个 mock 单测（落点几何、规�
 ```
 
 没有 `DEEPSEEK_API_KEY` 时自动走规则版；配了 Key 则走云端 prompt 新增的 C 写法 `{"pick":"red","on":"blue"}`。
+
+### 会话记忆与连续指令（`sim/sim_memory.py`）
+
+以前一次运行只处理一句指令；现在支持**做完一句接着做下一句**，并且有一套轻量「记忆」：
+
+- **连续指令（队列）**：多个参数各算一句，或单句里用 `；` / `;` 拆开；每句开始都会**重新拍照识别**（上一句搬走/叠高的方块位置自动更新），不沿用旧坐标。
+  ```bash
+  bash sim/scripts/pick_live.sh "把红色方块放到蓝色方块旁边；把黄色方块放到红色左边"
+  bash sim/scripts/pick_live.sh "把红色放到蓝色旁边" "把黄色放到红色左边"   # 效果一样
+  ```
+- **会话模式（一句一句接着输入）**：加 `--session`（或 `SIM_SESSION=1`），每句做完后停在等待状态，在**终端直接输入下一句**回车即可继续；也可以把文字写进 `outputs/next_instruction.txt`（便于脚本/网页往运行中的会话投喂指令），输入 `quit` 结束。等待期间窗口保持刷新不卡死。
+  ```bash
+  bash sim/scripts/pick_live.sh --session "把红色方块放到蓝色方块旁边"
+  ```
+- **记忆内容**（持久化到 `data/logs/sim_memory.json`，已 gitignore）：
+  - 最近 12 条指令记录：原文、来源（云端/规则）、搬了哪些方块、落点、是否成功；
+  - 上一次拍照看到的各方块 3D 位置；
+  - 上一句实际搬过的方块颜色 → 用于理解指代词：**「把它放到绿色方块旁边」** 会按上一句搬过的 red 解析成「把红色…」；英文 `put it next to blue` 同理；
+  - 云端大脑的 prompt 会附带最近 2 句历史作为上下文，但明确注明「方块当前位置一律以本次照片为准」（记忆不替代重新感知）。
+- 连续模式下某一句**没得到可执行任务就跳过**，不会像单句模式那样回退到写死的默认任务表（避免重复搬旧任务）。
+
+```bash
+python tests/test_session.py   # 10 个纯逻辑用例（拆分指令、记忆读写/容错、代词解析、上下文、多句循环、收件箱）
+```
 
 ---
 

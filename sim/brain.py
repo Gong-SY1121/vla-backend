@@ -516,10 +516,12 @@ def look_only(model, data):
     return found, img, Xw, Yw
 
 
-def think(instruction, found, img, Xw, Yw):
+def think(instruction, found, img, Xw, Yw, memory_text=""):
     """第 2 步：根据照片 + 指令出任务表 → 返回 (任务表, 方案来源)。
     云端大模型调用要几秒，所以单独拆出来：
-    pick_live.py 可以先把 MuJoCo 窗口打开，再调这个，等模型时窗口已经看得见。"""
+    pick_live.py 可以先把 MuJoCo 窗口打开，再调这个，等模型时窗口已经看得见。
+    memory_text：会话记忆给的简短历史（上一句做什么、搬过哪块），只作上下文，
+    方块当前位置一律以本次照片为准。"""
     if img is None:
         return [], "拍照失败"
     if not found:
@@ -529,6 +531,8 @@ def think(instruction, found, img, Xw, Yw):
     mode = os.environ.get("SIM_BRAIN", "auto").strip().lower()   # auto / cloud / rule
     prompt = PROMPT % (img.shape[1], img.shape[0],
                        "、".join(found.keys()), instruction)
+    if memory_text:
+        prompt += "\n\n补充上下文（只作参考，物体当前位置以这张照片为准）：\n" + memory_text
     tasks = []
     source = ""
 
@@ -557,11 +561,11 @@ def think(instruction, found, img, Xw, Yw):
     return tasks, source
 
 
-def make_plan(model, data, instruction):
+def make_plan(model, data, instruction, memory_text=""):
     """看一眼 → 想办法 → 返回 (认出的方块, 照片, 任务表, 方案来自哪里)
     = look_only + think（brain.py 单独跑、或别处调用时用这个就够）"""
     found, img, Xw, Yw = look_only(model, data)
-    tasks, source = think(instruction, found, img, Xw, Yw)
+    tasks, source = think(instruction, found, img, Xw, Yw, memory_text=memory_text)
     return found, img, tasks, source
 
 

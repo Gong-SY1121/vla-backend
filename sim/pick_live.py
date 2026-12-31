@@ -4,6 +4,8 @@
 # 用法（在 vla-backend 环境、sim 目录下）：
 #     bash scripts/pick_live.sh                    <- 推荐，环境变量都配好了
 #     bash scripts/pick_live.sh "把红色和蓝色方块搬到左边"   <- 也可以临时换一句指令
+#     bash scripts/pick_live.sh "把红色放到蓝色旁边；把黄色放到红色左边"  <- 连续多句（；分隔或分多个参数）
+#     bash scripts/pick_live.sh --session "第一句"   <- 会话模式：做完一句后可继续输入下一句
 # 或者：
 #     python pick_live.py
 #
@@ -23,6 +25,7 @@ import numpy as np
 import look
 import brain
 import grasp_pose
+import sim_memory
 import mujoco
 # 注意：不在这里 import mujoco.viewer。
 # 它一 import 就会加载 GLFW（弹窗用的库），无窗口模式下懒得碰它，避免 WSLg 图形栈再崩。
@@ -32,6 +35,8 @@ SIM_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SIM_DIR)
 OUT_DIR = os.path.join(PROJECT_ROOT, "outputs")      # 生成的图片统一放这里
 os.makedirs(OUT_DIR, exist_ok=True)
+MEMORY_PATH = os.path.join(PROJECT_ROOT, "data", "logs", "sim_memory.json")  # 会话记忆（已 gitignore）
+INBOX_PATH = os.path.join(OUT_DIR, "next_instruction.txt")                   # 会话模式收下一句的"收件箱"
 # 默认场景 my_scene.xml（方块自带 yaw 旋转）；设环境变量 SIM_MODEL 可换场景（my_scene_yaw.xml 是兼容别名）。
 # 相对路径依次按 当前目录 / 项目根 / sim 目录 去找，避免 cd 到 sim 后对不上。
 def _resolve_model():
@@ -293,8 +298,13 @@ def _make_watch(model, data):
         return None
 
 
-def run_loop(model, data, viewer):
-    """主循环：每个窗口帧推进 10 个物理步(20ms)，并把状态同步给窗口"""
+def run_loop(model, data, viewer, stop_at_end=False):
+    """主循环：每个窗口帧推进 10 个物理步(20ms)，并把状态同步给窗口。
+
+    stop_at_end=True：跑完最后阶段("结束")停 0.6s 就返回，交给外层做下一句指令；
+    stop_at_end=False（默认，老行为）：无窗口 1s 后自动收工、有窗口一直留着直到用户关。
+    返回 True 表示本句因连续抓空被提前中止（目标没搬成）。
+    """
     dt = model.opt.timestep
     n_steps = 10                    # 每帧 10 * 2ms = 20ms 仿真
     frame_target = n_steps * dt     # 20ms 真实时间 -> 约 50 帧/秒
@@ -307,6 +317,7 @@ def run_loop(model, data, viewer):
     g0 = float(data.ctrl[7])
     R0 = data.xmat[model.body("hand").id].reshape(3, 3).copy()   # 本阶段起点的夹爪姿态
     entering = True
+    failed = False                                               # 连续抓空提前中止
     watch = _make_watch(model, data)                             # 可选：擦碰监测
 
     while viewer.is_running():
@@ -364,6 +375,7 @@ def run_loop(model, data, viewer):
                         continue
                     else:
                         print("      → 连续抓空 %d 次，放弃重试，停在原地" % MAX_RETRY)
+                        failed = True
                         phase_i = len(PHASES) - 1      # 跳到最后一个"hold"阶段不动
                         t_start = data.time
                         p0 = pinch(model, data).copy()
@@ -404,17 +416,77 @@ def run_loop(model, data, viewer):
         if rest > 0:
             time.sleep(rest)
 
-        # 无窗口模式没有"用户关窗口"这个动作：进到最后"结束"阶段停 1 秒就自己收工
-        if isinstance(viewer, _NullViewer) and phase_i == len(PHASES) - 1 \
-                and data.time - t_start >= 1.0:
-            viewer.closed = True
+        if phase_i == len(PHASES) - 1:
+            idle = data.time - t_start
+            # 连续多句/会话模式：这一句做完稍停一下就交回外层，窗口不关
+            if stop_at_end and idle >= 0.6:
+                break
+            # 无窗口模式没有"用户关窗口"这个动作：进到最后"结束"阶段停 1 秒就自己收工
+            if isinstance(viewer, _NullViewer) and idle >= 1.0:
+                viewer.closed = True
 
     if watch is not None:
         watch.report()
+    return failed
+
+
+def _poll_inbox(path):
+    """收件箱文件里有下一句就取走并返回；没有返回 None。"""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+    except Exception:
+        return None
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+    return text or None
+
+
+def wait_for_instruction(viewer, inbox_path=INBOX_PATH, poll=0.02):
+    """会话模式：一句做完后等下一句 —— 在终端输入后回车，或把文字写进收件箱文件。
+    等待期间窗口照常刷新（不会卡成"未响应"）。返回指令字符串；窗口关闭返回 None。"""
+    print("等待下一句指令：在终端直接输入后回车，或把文字写进 %s；输入 quit 退出" % inbox_path)
+    set_status(state="idle", stage="等待下一句指令", progress=1.0,
+               message="上一句已完成；在终端输入下一句指令，或写入 outputs/next_instruction.txt")
+    stdin_ok = True
+    try:
+        import select  # noqa: F401
+    except Exception:
+        stdin_ok = False
+    while viewer.is_running():
+        text = _poll_inbox(inbox_path)
+        if text:
+            return text
+        if stdin_ok:
+            try:
+                import select
+                ready, _, _ = select.select([sys.stdin], [], [], poll)
+                if ready:
+                    line = sys.stdin.readline()
+                    if line == "":
+                        stdin_ok = False      # 终端 EOF（Ctrl-D / 管道结束）：不再等键盘
+                    else:
+                        line = line.strip()
+                        if line:
+                            return line
+            except Exception:
+                stdin_ok = False
+        else:
+            time.sleep(poll)
+        try:
+            viewer.set_texts((None, None, "等待下一句指令",
+                              "type in terminal, or write outputs/next_instruction.txt"))
+            viewer.sync()
+        except Exception:
+            pass
+    return None
 
 
 def main():
-
     global PHASES, RETRY_TO, TASKS
 
     model = mujoco.MjModel.from_xml_path(MODEL_PATH)
@@ -426,16 +498,39 @@ def main():
 
     reset_pose(model, data)
 
+    # ---------- 指令队列：多句连续做（；分隔 / 多个参数 / --session 逐句输入）----------
+    raw_args = list(sys.argv[1:])
+    session = ("--session" in raw_args) or (
+        os.environ.get("SIM_SESSION", "").strip().lower() in ("1", "true", "yes", "on"))
+    args = [a for a in raw_args if a != "--session"]
+    queue = sim_memory.split_instructions(args) or [INSTRUCTION]
+    if len(queue) > 1:
+        print("指令队列（共 %d 句；每句做完都会重新拍照、认出方块新位置再做下一句）：" % len(queue))
+        for qi, q in enumerate(queue, 1):
+            print("  %d) %s" % (qi, q))
+    else:
+        print("指令：%s" % queue[0])
+
+    # ---------- 会话记忆：读上次留下的记录（只作参考，位置每次重新拍照为准）----------
+    mem = sim_memory.SessionMemory(MEMORY_PATH)
+    if mem.history:
+        print("已加载会话记忆：之前做过 %d 句，上一句「%s」%s"
+              % (len(mem.history), mem.last_instruction,
+                 "，搬过 %s" % mem.last_moved if mem.last_moved else ""))
+    if session:
+        print("会话模式：每句做完会等下一句——终端输入回车，或写入 %s；输入 quit 结束"
+              % INBOX_PATH)
+        try:
+            if os.path.exists(INBOX_PATH):
+                os.remove(INBOX_PATH)       # 清掉上次残留，别一启动就当成新指令
+        except Exception:
+            pass
+
     # 告诉网页：已经开始干活了
     set_status(state="running", stage="拍照/出任务表", progress=0.0,
                message="正在拍照、认方块、让大脑出任务表…")
 
-    # 指令：命令行里面另外给了一句就听命令行的，否则用上面写死的那句
-    instruction = " ".join(sys.argv[1:]).strip() or INSTRUCTION
-    print("指令：%s" % instruction)
-
     # ---------- 第一件事：先把窗口打开（网页点完按钮 1 秒内就能看到它）----------
-    # 拍照、问大模型都挪到这之后做：窗口开着等，用户不用干等一个没反应的界面。
     if HEADLESS:
         print("无窗口模式：不弹 MuJoCo 窗口，后台跑物理、进度照常写到网页")
         viewer = _NullViewer()
@@ -461,70 +556,109 @@ def main():
         except Exception:
             pass
 
-        # ---------- 先看一眼：照片 → 认方块（2~3 秒，EGL 离屏拍，不弹第二个窗口）----------
-        print("先拍一张俯视照片，再让大脑想想要怎么干…")
-        found, photo, Xw, Yw = brain.look_only(model, data)
+        idx = 0
+        while viewer.is_running():
+            # ---------- 取下一句指令 ----------
+            if idx < len(queue):
+                instruction = queue[idx]
+                idx += 1
+            elif session and not HEADLESS:
+                instruction = wait_for_instruction(viewer, INBOX_PATH)
+                if instruction is None:
+                    break
+            else:
+                break
+            if instruction.strip().lower() in ("quit", "exit", "q", "退出", "结束"):
+                print("收到退出指令，结束会话")
+                break
+            # 后面还有活吗？有就让 run_loop 做完这句就返回，不一直挂着窗口
+            more = (idx < len(queue)) or (session and not HEADLESS)
 
-        # 3D 检测 + 6-DoF 抓取位姿：再拍一帧拿顶面点云，估 yaw、构造抓取姿态
-        grasps = {}
-        try:
-            _found_v, _img_v, _frame = look.see(model, data)
-            _det = look.detect_verbose(_frame["rgb"], _frame["depth"], _frame["cam"])
-            for _c, _d in _det.items():
-                _pos, _R, _yaw, _rel = grasp_pose.from_detection(_d)
-                grasps[_c] = (_pos, _R)
-                print("   %-7s 抓取位姿 pos=(%.3f,%.3f,%.3f) yaw=%.1f°%s"
-                      % (_c, _pos[0], _pos[1], _pos[2], math.degrees(_yaw),
-                         "" if _rel else "（yaw 不可靠，退化）"))
-        except Exception as exc:
-            print("   6-DoF 抓取位姿计算失败（%s），回退默认垂直向下" % exc)
+            print("\n===== 第 %d 句：%s =====" % (len(mem.history) + 1, instruction))
+            resolved = mem.resolve(instruction)
+            if resolved != instruction:
+                print("记忆：上一句搬过 %s，把这句里的「它 / 刚才那块」理解为它 → %s"
+                      % (mem.last_moved, resolved))
+            instruction = resolved
+
+            # ---------- 先看一眼：照片 → 认方块（每句都重新拍，不沿用上一句的位置）----------
+            print("先拍一张俯视照片，再让大脑想想要怎么干…")
+            found, photo, Xw, Yw = brain.look_only(model, data)
+
+            # 3D 检测 + 6-DoF 抓取位姿：再拍一帧拿顶面点云，估 yaw、构造抓取姿态
             grasps = {}
+            try:
+                _found_v, _img_v, _frame = look.see(model, data)
+                _det = look.detect_verbose(_frame["rgb"], _frame["depth"], _frame["cam"])
+                for _c, _d in _det.items():
+                    _pos, _R, _yaw, _rel = grasp_pose.from_detection(_d)
+                    grasps[_c] = (_pos, _R)
+                    print("   %-7s 抓取位姿 pos=(%.3f,%.3f,%.3f) yaw=%.1f°%s"
+                          % (_c, _pos[0], _pos[1], _pos[2], math.degrees(_yaw),
+                             "" if _rel else "（yaw 不可靠，退化）"))
+            except Exception as exc:
+                print("   6-DoF 抓取位姿计算失败（%s），回退默认垂直向下" % exc)
+                grasps = {}
 
-        if photo is not None:
-            from PIL import Image
-            photo_path = os.path.join(OUT_DIR, "look.png")
-            Image.fromarray(photo).save(photo_path)
-            print("照片已保存 %s（这就是机械臂看到的画面）" % photo_path)
+            if photo is not None:
+                from PIL import Image
+                photo_path = os.path.join(OUT_DIR, "look.png")
+                Image.fromarray(photo).save(photo_path)
+                print("照片已保存 %s（这就是机械臂看到的画面）" % photo_path)
 
-        if found:
-            for color in CUBES:
-                if color in found:
-                    print("   %-7s 看到在 (%.3f, %.3f)"
-                          % (color, found[color][0], found[color][1]))
-                else:
-                    print("   %-7s 没看到，用原来写死的位置" % color)
-            CUBES.update(found)          # 用照片里认出来的位置，替换写死的坐标
+            if found:
+                for color in CUBES:
+                    if color in found:
+                        print("   %-7s 看到在 (%.3f, %.3f)"
+                              % (color, found[color][0], found[color][1]))
+                    else:
+                        print("   %-7s 没看到，用原来写死的位置" % color)
+                CUBES.update(found)          # 用照片里认出来的位置，替换写死的坐标
+                mem.update_positions(found)  # 记忆里的位置也用本次照片刷新
 
-        # ---------- 再想一想：问大模型（云端调用约几秒；窗口这段时间一直开着）----------
-        try:
-            viewer.set_texts((None, None, "状态", "大脑正在思考…"))
-            viewer.sync()
-        except Exception:
-            pass
-        set_status(state="running", stage="等大脑出任务表", progress=0.0,
-                   message="窗口已打开，大脑正在思考（云端模型调用中）…")
-        tasks, source = brain.think(instruction, found, photo, Xw, Yw)
+            # ---------- 再想一想：问大模型（云端调用约几秒；窗口这段时间一直开着）----------
+            try:
+                viewer.set_texts((None, None, "状态", "大脑正在思考…"))
+                viewer.sync()
+            except Exception:
+                pass
+            set_status(state="running", stage="等大脑出任务表", progress=0.0,
+                       message="窗口已打开，大脑正在思考（云端模型调用中）…")
+            tasks, source = brain.think(instruction, found, photo, Xw, Yw,
+                                        memory_text=mem.context())
 
-        if tasks:
-            TASKS = tasks                # 用大脑给的新任务表，替换写死的
-            print("本次任务表（来自 %s）：" % source)
-        else:
-            print("没拿到新任务，沿用写死的任务表：")
-        for color, dst in TASKS:
-            print("   搬 %-7s → 放到 (%.3f, %.3f)，捏合高度 z=%.3f%s"
-                  % (color, dst[0], dst[1], dst[2],
-                     "（叠放）" if dst[2] > 0.03 else ""))
-        PHASES, RETRY_TO = make_phases(TASKS, grasps)   # 坐标、任务、6-DoF 抓取位姿都定了，重新生成剧本
+            if tasks:
+                TASKS = tasks                # 用大脑给的新任务表，替换写死的
+                print("本次任务表（来自 %s）：" % source)
+            elif more:
+                # 连续做多句时，某一句没出任务就跳过，绝不能拿旧任务表重复搬
+                print("这一句没有可执行的任务（来源：%s），跳过" % (source or "无"))
+                mem.record(instruction, source or "无任务", [],
+                           note="没有可执行任务，已跳过")
+                continue
+            else:
+                print("没拿到新任务，沿用写死的任务表：")
+            for color, dst in TASKS:
+                print("   搬 %-7s → 放到 (%.3f, %.3f)，捏合高度 z=%.3f%s"
+                      % (color, dst[0], dst[1], dst[2],
+                         "（叠放）" if dst[2] > 0.03 else ""))
+            PHASES, RETRY_TO = make_phases(TASKS, grasps)   # 坐标、任务、位姿都定了，重新生成剧本
 
-        # 把任务表写进状态文件，网页上就能看到"要搬哪几块、放到哪"
-        set_status(state="running", stage="准备", progress=0.0, message="",
-                   tasks=[[c, round(float(d[0]), 3), round(float(d[1]), 3)]
-                          for c, d in TASKS])
+            # 把任务表写进状态文件，网页上就能看到"要搬哪几块、放到哪"
+            set_status(state="running", stage="准备", progress=0.0, message="",
+                       tasks=[[c, round(float(d[0]), 3), round(float(d[1]), 3)]
+                              for c, d in TASKS])
 
-        try:
-            run_loop(model, data, viewer)
-        except KeyboardInterrupt:
-            pass
+            try:
+                aborted = run_loop(model, data, viewer, stop_at_end=more)
+            except KeyboardInterrupt:
+                break
+            mem.record(instruction, source or "默认任务表", TASKS, aborted=aborted,
+                       note=("连续抓空，提前中止" if aborted else ""))
+            print("记忆已更新：%s（历史共 %d 条）"
+                  % ("上一句搬过 %s" % mem.last_moved if mem.last_moved else "这一句没搬成",
+                     len(mem.history)))
+
     if HEADLESS:
         print("仿真结束（无窗口模式）")
         set_status(message="搬完了（网页触发，无窗口模式）")   # 保留 state=done，别覆盖成 closed
