@@ -35,13 +35,14 @@ import look     # noqa: E402  真实 look（检验 zones_from_model 与阈值）
 import brain    # noqa: E402
 
 
-# 和 my_scene.xml 一致：两块区域在桌子远端两个角
+# 和 my_scene.xml 一致：两块区域占满桌子远端两个角
 # 红色在画面左上角（x 小、y 负），蓝色在画面右上角（x 小、y 正）
+# 外侧紧贴桌子边框：x=−0.37（远端边）、y=±0.62（左右边）
 ZONES = {
-    "blue": {"center": (-0.27, 0.54), "half": (0.095, 0.065),
-             "bbox": (-0.365, -0.175, 0.475, 0.605)},
-    "red":  {"center": (-0.27, -0.54), "half": (0.095, 0.065),
-             "bbox": (-0.365, -0.175, -0.605, -0.475)},
+    "blue": {"center": (-0.24, 0.48), "half": (0.13, 0.14),
+             "bbox": (-0.37, -0.11, 0.34, 0.62)},
+    "red":  {"center": (-0.24, -0.48), "half": (0.13, 0.14),
+             "bbox": (-0.37, -0.11, -0.62, -0.34)},
 }
 
 # 初始 6 块方块都在桌面中间，不在任何区域里
@@ -67,21 +68,21 @@ def test_zones_from_model():
     class FakeModel:
         ngeom = 4
         geom_pos = np.array([[0.05, 0.0, -0.02],
-                             [-0.27, 0.54, 0.0006],
-                             [-0.27, -0.54, 0.0006],
+                             [-0.24, 0.48, 0.0006],
+                             [-0.24, -0.48, 0.0006],
                              [0.10, 0.0, 0.0]])
         geom_size = np.array([[0.42, 0.62, 0.02],
-                              [0.095, 0.065, 0.0006],
-                              [0.095, 0.065, 0.0006],
+                              [0.13, 0.14, 0.0006],
+                              [0.13, 0.14, 0.0006],
                               [0.02, 0.02, 0.02]])
 
     names = {0: "table_top", 1: "zone_blue", 2: "zone_red", 3: "cube_red"}
     z = look.zones_from_model(FakeModel(), name_of=lambda gid: names.get(gid, ""))
     assert set(z) == {"blue", "red"}, z
-    assert np.allclose(z["blue"]["center"], (-0.27, 0.54))
-    assert np.allclose(z["blue"]["half"], (0.095, 0.065))
-    assert np.allclose(z["blue"]["bbox"], (-0.365, -0.175, 0.475, 0.605))
-    assert np.allclose(z["red"]["bbox"], (-0.365, -0.175, -0.605, -0.475))
+    assert np.allclose(z["blue"]["center"], (-0.24, 0.48))
+    assert np.allclose(z["blue"]["half"], (0.13, 0.14))
+    assert np.allclose(z["blue"]["bbox"], (-0.37, -0.11, 0.34, 0.62))
+    assert np.allclose(z["red"]["bbox"], (-0.37, -0.11, -0.62, -0.34))
     # 没有 zone_* 的模型 → 空字典（没有区域的旧场景也能正常跑）
     assert look.zones_from_model(FakeModel(), name_of=lambda gid: "table_top") == {}
 
@@ -104,6 +105,9 @@ def test_zones_inside_look_view_and_work_area():
         x0, x1, y0, y1 = zone["bbox"]
         assert -0.37 - 1e-9 <= x0 and x1 <= 0.47 + 1e-9, (color, zone["bbox"])
         assert -0.62 - 1e-9 <= y0 and y1 <= 0.62 + 1e-9, (color, zone["bbox"])
+        # 外侧边框要贴着桌子边框：x 远端边 −0.37、y 左右边 ±0.62
+        assert abs(x0 - (-0.37)) < 1e-9, (color, x0)
+        assert abs((y0 if y0 < 0 else y1) - (0.62 if y0 > 0 else -0.62)) < 1e-9, (color, zone["bbox"])
         assert look.WORK_X[0] <= x0 and x1 <= look.WORK_X[1], (color, look.WORK_X)
         assert look.WORK_Y[0] <= y0 and y1 <= look.WORK_Y[1], (color, look.WORK_Y)
         for x in (x0, x1):
@@ -123,18 +127,24 @@ def test_zone_z_filter_threshold():
 
 
 # ---------- 2. 区域里排落点 ----------
-def test_zone_slots_six_grid():
+def test_zone_slots_grid():
     slots = brain.zone_slots(ZONES["blue"])
-    assert len(slots) == 6, slots
+    # 0.26×0.28 的区域，留 8mm 边距后按 0.055m 网格排：4×5 = 20 个落点
+    assert len(slots) == 20, len(slots)
     for x, y in slots:
-        # 方块整体要落在区域内（中心离边至少 CUBE_HALF）
+        # 方块整体要落在区域内（中心离边至少 CUBE_HALF），且离桌面边缘留出余量不会探出桌外
         assert _in_bbox(x, y, ZONES["blue"]["bbox"], shrink=CUBE_HALF), (x, y)
+        assert x - CUBE_HALF >= -0.37 + brain.ZONE_EDGE - 1e-9, (x, y)
+        assert abs(y) + CUBE_HALF <= 0.62 - brain.ZONE_EDGE + 1e-9, (x, y)
     # 两两不重叠（中心距至少 方块边长 + 4mm，按棋盘距离判）
     for i in range(len(slots)):
         for j in range(i + 1, len(slots)):
             dx = abs(slots[i][0] - slots[j][0])
             dy = abs(slots[i][1] - slots[j][1])
             assert max(dx, dy) >= 2 * CUBE_HALF + 0.004 - 1e-9, (slots[i], slots[j])
+    # 前 6 个（搬全部 6 块时用到的）都在区域中心附近，不碰最外侧角落
+    for x, y in slots[:6]:
+        assert abs(x - (-0.24)) <= 0.07 and abs(y - 0.48) <= 0.06, (x, y)
     # 第一个落点应当靠近区域中心
     cx, cy = ZONES["blue"]["center"]
     assert abs(slots[0][0] - cx) < 0.05 and abs(slots[0][1] - cy) < 0.05
