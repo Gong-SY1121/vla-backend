@@ -104,23 +104,23 @@ HOME = np.array([0.0, -0.3, 0.0, -1.6, 0.0, 1.6, 0.785])   # 机械臂初始姿�
 # 一句话指令：给"大脑"听的话。命令行里另外写一句（bash pick_live.sh "..."）可以临时覆盖。
 INSTRUCTION = "把红色和蓝色的方块搬到桌子上空着的地方，一个放左边一个放右边"
 
-# 六个方块的中心坐标（和 my_scene.xml 里各 cube 的 pos 一致）
+# 六个方块的中心坐标（和 my_scene.xml 里各 cube 的 pos 一致；都在桌面中间，两个桌角留给红/蓝区域）
 CUBES = {
     "red":    np.array([0.40,  0.00, 0.022]),
-    "blue":   np.array([0.37,  0.18, 0.022]),
-    "green":  np.array([0.37, -0.18, 0.022]),
-    "cyan":   np.array([0.37,  0.34, 0.022]),
-    "purple": np.array([0.37, -0.34, 0.022]),
-    "yellow": np.array([0.29,  0.00, 0.022]),
+    "blue":   np.array([0.35,  0.17, 0.022]),
+    "green":  np.array([0.35, -0.17, 0.022]),
+    "cyan":   np.array([0.27,  0.17, 0.022]),
+    "purple": np.array([0.27, -0.17, 0.022]),
+    "yellow": np.array([0.27,  0.00, 0.022]),
 }
 
 # ---------- 搬运任务表：想搬哪几块、各自放到哪 ----------
 # 每项 = (颜色, 落点坐标)。落点都选桌上空位，彼此至少隔 12cm，别撞到别的方块。
 # 启动时这个表会被大脑给的新任务表替换；大脑没给出任务时才沿用下面这张（备用）。
 TASKS = [
-    ("red",    np.array([0.25, 0.14, 0.022])),
-    ("yellow", np.array([0.25, 0.26, 0.022])),
-    ("blue",   np.array([0.25, 0.38, 0.022])),
+    ("red",    np.array([0.21,  0.10, 0.022])),
+    ("yellow", np.array([0.42,  0.11, 0.022])),
+    ("blue",   np.array([0.21, -0.10, 0.022])),
 ]
 
 
@@ -498,6 +498,18 @@ def main():
 
     reset_pose(model, data)
 
+    # 桌角区域（场景里 zone_red / zone_blue 两块色板）：给「放到蓝色区域」这类指令排落点用
+    try:
+        zones = look.zones_from_model(model)
+    except Exception as exc:
+        print("读取桌角区域失败（%s），按无区域继续" % exc)
+        zones = {}
+    if zones:
+        print("桌角区域：%s" % brain.zones_text(zones))
+        for zc, zz in sorted(zones.items()):
+            _x0, _x1, _y0, _y1 = zz["bbox"]
+            print("   %-5s 区域 x %.3f~%.3f, y %.3f~%.3f" % (zc, _x0, _x1, _y0, _y1))
+
     # ---------- 指令队列：多句连续做（；分隔 / 多个参数 / --session 逐句输入）----------
     raw_args = list(sys.argv[1:])
     session = ("--session" in raw_args) or (
@@ -625,7 +637,7 @@ def main():
             set_status(state="running", stage="等大脑出任务表", progress=0.0,
                        message="窗口已打开，大脑正在思考（云端模型调用中）…")
             tasks, source = brain.think(instruction, found, photo, Xw, Yw,
-                                        memory_text=mem.context())
+                                        memory_text=mem.context(), zones=zones)
 
             if tasks:
                 TASKS = tasks                # 用大脑给的新任务表，替换写死的

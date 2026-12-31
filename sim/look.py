@@ -46,6 +46,10 @@ WORK_X = (0.22, 0.46)
 WORK_Y = (-0.42, 0.42)
 WORK_Z = (-0.02, 0.30)
 
+# 桌角区域（my_scene.xml 里 zone_red / zone_blue 两块色板）：只是贴在桌面上的薄片（顶面 z≈1mm），
+# 不是要抓的方块；颜色和红/蓝方块一样，所以认方块时按高度把这片薄薄的地面排除掉。
+ZONE_Z_MAX = 0.012                    # 低于这个高度的彩色像素当作区域色板、不算方块
+
 
 # ---------- 1. 拍图（RGB + 深度） ----------
 def _make_mjv_camera(cfg):
@@ -116,7 +120,7 @@ def detect_verbose(rgb, depth, cam):
     P = cam.unproject_image(depth)               # (H, W, 3) 世界坐标点云
     on_work = ((P[..., 0] > WORK_X[0]) & (P[..., 0] < WORK_X[1])
                & (P[..., 1] > WORK_Y[0]) & (P[..., 1] < WORK_Y[1])
-               & (P[..., 2] > WORK_Z[0]) & (P[..., 2] < WORK_Z[1]))
+               & (P[..., 2] > ZONE_Z_MAX) & (P[..., 2] < WORK_Z[1]))
     color_ok = (sat > 0.12) & (mx > 0.30) & (margin < HUE_TOL)
     base = on_work & color_ok
 
@@ -146,6 +150,40 @@ def detect(rgb, depth, cam):
     """detect_verbose 的简化版：{颜色: 方块中心 (x, y, z)}。
     z 是从深度量出来的方块中心高度：放在桌面上 ≈ 0.022，被抬到 0.1m 高的台子上 ≈ 0.122。"""
     return {name: d["center"] for name, d in detect_verbose(rgb, depth, cam).items()}
+
+
+# ---------- 桌角区域：从场景里读红/蓝区域的范围（给大脑排落点用） ----------
+def zones_from_model(model, data=None, name_of=None):
+    """读模型里名字叫 zone_<颜色> 的区域 geom，返回
+        {颜色: {"center": (x, y), "half": (hx, hy), "bbox": (x0, x1, y0, y1)}}
+    区域是贴在桌面上、不参与碰撞的薄片（见 my_scene.xml）；默认只用 model.geom_pos
+    （区域直接写在 worldbody 里、没有旋转，所以 geom_pos 就是世界坐标）。
+    data 给定时用 data.geom_xpos（能带上父 body 的变换，但不再支持旋转的区域）。
+    name_of(gid) 可注入名字查询：默认用 mujoco.mj_id2name，mock 测试可传自定义函数。"""
+    if name_of is None:
+        def name_of(gid):
+            try:
+                return mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, int(gid)) or ""
+            except Exception:
+                return ""
+    out = {}
+    for gid in range(int(model.ngeom)):
+        name = (name_of(gid) or "").strip()
+        if not name.startswith("zone_"):
+            continue
+        color = name[len("zone_"):].strip().lower()
+        if color not in HUES:
+            continue
+        if data is not None:
+            pos = np.asarray(data.geom_xpos[gid], float)
+        else:
+            pos = np.asarray(model.geom_pos[gid], float)
+        size = np.asarray(model.geom_size[gid], float)
+        cx, cy = float(pos[0]), float(pos[1])
+        hx, hy = float(size[0]), float(size[1])
+        out[color] = {"center": (cx, cy), "half": (hx, hy),
+                      "bbox": (cx - hx, cx + hx, cy - hy, cy + hy)}
+    return out
 
 
 def see(model, data, cam_cfg=None):

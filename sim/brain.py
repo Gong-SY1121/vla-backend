@@ -19,6 +19,7 @@
 """
 import io
 import os
+import re
 import json
 import math
 import base64
@@ -37,16 +38,18 @@ PROMPT = """你是一台机械臂的大脑。下面这张图是从正上方拍�
 
 现在桌上有这些颜色的方块：%s。
 （只认这六个英文名：red, yellow, green, cyan, blue, purple）
+桌面上画着彩色区域（贴在桌面上的色板，是地方不是方块）：%s
 
 人的指令：%s
 
-这个机械臂会两种动作：
+这个机械臂会三种动作：
 1) 把某个方块整个夹起来，平放到桌面上的空位；
-2) 把某个方块夹起来，叠放到另一个本来就在桌面上的方块正上方（只支持叠一层，不会推、不会倒）。
+2) 把某个方块夹起来，叠放到另一个本来就在桌面上的方块正上方（只支持叠一层，不会推、不会倒）；
+3) 把方块夹起来，放进桌面上的红色或蓝色区域里（区域里会自动把多块方块排开，不用你算位置）。
 
 你不用自己算位置，只回答两件事：
-1. pick：要搬哪个颜色的方块（英文颜色名）。
-2. 放到哪里，三种写法选一种：
+1. pick：要搬哪个颜色的方块（英文颜色名；说"所有方块/全部"时也可以写 "all"，程序会展开成每一块）。
+2. 放到哪里，四种写法选一种：
    A. 指令说"放到某个方块的左边/右边/旁边"——用这种：
       {"pick":"purple","side":"left","ref":"yellow"}
       side 只能填 left / right / near，near 表示旁边、附近。
@@ -56,19 +59,25 @@ PROMPT = """你是一台机械臂的大脑。下面这张图是从正上方拍�
    C. 指令说"放到某个方块上面/叠在某个方块上"——用这种：
       {"pick":"red","on":"blue"}
       on 填底下那个方块的英文颜色名，它必须本来就在桌面上、且没有叠在别的东西上面。
+   D. 指令说"放到红色区域/蓝色区域/某个区域里"——用这种：
+      {"pick":"red","zone":"blue"}
+      zone 填区域的颜色（只有 blue / red 两块区域）。说"所有方块/全部"时写 {"pick":"all","zone":"blue"}。
 
-要搬多块就写在 plan 列表里，最多 3 条，格式：
+要搬多块就写在 plan 列表里，最多 6 条，格式：
 {"plan":[{"pick":"purple","side":"left","ref":"yellow"}]}
 
 例子：
 指令"把紫色方块放到黄色方块左边" 回复 {"plan":[{"pick":"purple","side":"left","ref":"yellow"}]}
 指令"把红色方块放到蓝色方块上面" 回复 {"plan":[{"pick":"red","on":"blue"}]}
+指令"把所有方块放到蓝色区域" 回复 {"plan":[{"pick":"all","zone":"blue"}]}
+指令"把红色方块放到蓝色区域" 回复 {"plan":[{"pick":"red","zone":"blue"}]}
 指令"把红色方块挪到空的地方" 回复 {"plan":[{"pick":"red","side":"any"}]}
 指令"搬走蓝色方块" 回复 {"plan":[{"pick":"blue","side":"any"}]}
 
 注意：
 - 说"放到某个方块左边/右边/旁边"是能做到的，用 A 写法回答，不要给空计划。
 - 说"放到某个方块上面/叠起来"用 C 写法回答；只允许叠一层，叠放时不要同时把底下那块也写进 plan。
+- 说"放到红色区域/蓝色区域"用 D 写法回答：区域是图上的色板，别和同色的方块混淆。
 - 只有指令要搬的颜色图上真的没有，或要求叠两层以上/放到不存在的东西上，才回复 {"plan":[]}。
 - 只输出一个 JSON 对象，不要输出解释文字，不要用代码块包裹。"""
 
@@ -86,8 +95,16 @@ COLOR_WORDS = {
 AREA_X = (0.20, 0.44)          # 桌面坐标 x 范围
 AREA_Y = (-0.40, 0.40)         # 桌面坐标 y 范围
 CLEAR = 0.09                   # 落点离别的方块 / 别的落点至少这么远（米）= 12cm
-MAX_TASKS = 3                  # 最多搬几块（每块 11 秒左右，再多就太久了）
+MAX_TASKS = 6                  # 最多搬几块（六块方块全搬进区域约 1 分钟；原来只有 3）
 REL_OFFSET = 0.10              # "放到某方块的左边/右边" 离它多远（米，必须 > CLEAR）
+
+# ---------- 桌角区域（场景里的 zone_red / zone_blue 色板） ----------
+# 指令说「放到蓝色区域/红色区域」时，落点不再随机找空位，而是在这块区域里按网格排开。
+ZONE_STEP = 0.055              # 区域里相邻两个落点的中心距（方块边长 44mm + 11mm 空隙）
+ZONE_EDGE = 0.004              # 方块边缘离区域边界至少留 4mm
+ALL_PICKS = ("all", "every", "全部", "所有", "全部方块", "所有方块")
+# 「XX 区域」：中文「蓝色区域 / 红色区 / 蓝区」，英文 "blue zone / red area"
+_ZONE_RE = re.compile(r"(红|蓝|red|blue)\s*色?\s*(?:的)?\s*(?:区域|区|zone|area|box|框)")
 
 # 叠放（把一块放到另一块正上方）：只支持单层，底下方块必须本来就在桌面上。
 CUBE_H = 2.0 * look.CUBE_HALF  # 方块高度（米）= 0.044
@@ -115,6 +132,57 @@ SIDE_DIR = {
     "up":    (0.0, 1.0),
     "down":  (0.0, -1.0),
 }
+
+
+# ---------- 桌角区域：解析指令 + 在区域里排落点 ----------
+def parse_zone(instruction):
+    """找指令里的「XX 区域」说法，返回 (区域颜色, 去掉区域短语后的句子)；没提到区域返回 ("", 原句)。
+
+    支持「蓝色区域 / 蓝色区 / 蓝区 / 红色区域 / red zone / blue area」。
+    必须先去掉区域短语：否则「把红色方块放到蓝色区域」里的「蓝」会被当成蓝色方块去搬。
+    """
+    low = instruction.lower()
+    m = _ZONE_RE.search(low)
+    if not m:
+        return "", instruction
+    word = m.group(1)
+    color = "blue" if word in ("蓝", "blue") else "red"
+    rest = low[:m.start()] + " " + low[m.end():]
+    return color, rest
+
+
+def in_zone(p, zone):
+    """点 p（物体中心）的 x/y 是否落在区域矩形里。"""
+    x0, x1, y0, y1 = zone["bbox"]
+    return (x0 <= float(p[0]) <= x1) and (y0 <= float(p[1]) <= y1)
+
+
+def zone_slots(zone, step=ZONE_STEP, margin=ZONE_EDGE):
+    """在区域里按网格排出所有能完整放下一块方块的中心点，按离区域中心由近到远排序。
+    区域太小（放不下一块）返回 []。"""
+    cx, cy = zone["center"]
+    hx, hy = zone["half"]
+    ax, ay = hx - look.CUBE_HALF - margin, hy - look.CUBE_HALF - margin   # 中心能偏多远才不出界
+    if ax < -1e-9 or ay < -1e-9:
+        return []
+
+    def _axis(a):
+        if a < step * 0.5:
+            return [0.0]
+        n = int(2.0 * a // step) + 1        # +1：两端都放；n 个点等距铺满 2a
+        return [float(v) for v in np.linspace(-a, a, n)]
+
+    pts = [(float(cx + dx), float(cy + dy)) for dx in _axis(ax) for dy in _axis(ay)]
+    pts.sort(key=lambda p: (p[0] - cx) ** 2 + (p[1] - cy) ** 2)
+    return pts
+
+
+def zones_text(zones):
+    """把区域字典写成给模型看的说明文字（也用于终端打印）。"""
+    if not zones:
+        return "（本场景没有区域）"
+    cn = {"red": "红色", "blue": "蓝色"}
+    return "、".join("%s 区域（图上的%s色板）" % (c, cn.get(c, c)) for c in zones)
 
 
 # ================= 1. 看 =================
@@ -264,14 +332,34 @@ def _resolve_spot(x, y, guards):
     return spot, True
 
 
-def to_tasks(plan, found, Xw, Yw):
-    """把模型的 plan（"放某方块左边" 或 像素落点）变成我们程序能用的任务表
-    [(颜色, 落点), ...]"""
-    H, W = Xw.shape
+def to_tasks(plan, found, Xw, Yw, zones=None):
+    """把模型的 plan（"放某方块左边" / 像素落点 / 叠在方块上 / 放进桌角区域）
+    变成我们程序能用的任务表 [(颜色, 落点), ...]。
+
+    zones：{颜色: {"center", "half", "bbox"}}（look.zones_from_model 的格式），
+    只有 plan 里出现 {"zone": ...} 时才用得到。"""
+    # 「所有方块」写法：一条 {"pick":"all", ...} 展开成每块各一条
+    expanded = []
+    for item in plan:
+        if isinstance(item, dict) and str(item.get("pick", "")).strip().lower() in ALL_PICKS:
+            for c in found:
+                sub = dict(item)
+                sub["pick"] = c
+                expanded.append(sub)
+        else:
+            expanded.append(item)
+    plan = expanded
+
+    H, W = Xw.shape if Xw is not None else (0, 0)
     tasks = []
     used = []
     # 障碍物 = 现在桌上所有方块的位置；之后每个新落点也算障碍，免得两两撞上
     blockers = [(float(p[0]), float(p[1])) for p in found.values()]
+    # 区域排落点时，只有「不会被搬走」的方块才算占着位置
+    plan_colors = {str(it.get("pick", "")).strip().lower()
+                   for it in plan if isinstance(it, dict)}
+    stay_blocks = [(float(p[0]), float(p[1])) for c, p in found.items() if c not in plan_colors]
+    zone_slots_left = {}        # {区域颜色: 还没用掉的网格落点}
 
     # 计划里的「叠放底下方块」：不能同时被搬走，且一块只能被叠一次（单层叠放）
     stack_refs = {str(it.get("on") or "").strip().lower()
@@ -316,6 +404,32 @@ def to_tasks(plan, found, Xw, Yw):
             tasks.append((color, drop))
             stacked_on.append(on)
             used.append((float(drop[0]), float(drop[1])))
+            continue
+
+        # ---- 区域：放进桌角色块里（自动按网格排开，不压区域里原有的方块）----
+        zone_name = str(item.get("zone") or "").strip().lower()
+        if zone_name:
+            zone = (zones or {}).get(zone_name)
+            if zone is None:
+                print("   跳过 %s：场景里没有 %s 区域" % (color, zone_name))
+                continue
+            if in_zone(found[color], zone):
+                print("   跳过 %s：它已经在 %s 区域里了" % (color, zone_name))
+                continue
+            if zone_name not in zone_slots_left:
+                sep = look.CUBE_HALF * 2.0 + 0.004
+                zone_slots_left[zone_name] = [
+                    s for s in zone_slots(zone)
+                    if all(max(abs(s[0] - bx), abs(s[1] - by)) >= sep for bx, by in stay_blocks)]
+            slots = zone_slots_left[zone_name]
+            if not slots:
+                print("   跳过 %s：%s 区域已经放满了" % (color, zone_name))
+                continue
+            x2, y2 = slots.pop(0)
+            print("   %-7s → %s 区域 (%.3f, %.3f) %s"
+                  % (color, zone_name, x2, y2, item.get("why", "")))
+            tasks.append((color, np.array([x2, y2, 0.022])))
+            used.append((x2, y2))
             continue
 
         guards = blockers + used
@@ -436,11 +550,36 @@ def _find_ref(hits, at, prefer_after=False):
     return (best[1], best[2]) if best is not None else ("", -1)
 
 
-def rule_plan(found, instruction):
+def rule_plan(found, instruction, zones=None):
     """规则版大脑：从指令里找颜色词（按出现先后）；
-    如果说了"放到某方块左边/右边/旁边"（参照物颜色紧挨着方位词），就真的放到它左边/右边/旁边；
-    如果说了"放到某方块上面/叠在…上"（参照物颜色紧挨着叠放词），就叠到它正上方（单层）；
+    说了"放到红色/蓝色区域里"就全部放进那块区域（没点颜色＝所有方块）；
+    说了"放到某方块左边/右边/旁边"（参照物颜色紧挨着方位词）就放到它旁边；
+    说了"放到某方块上面/叠在…上"就叠到它正上方（单层）；
     否则自动找个空位。"""
+    # 区域优先：必须在叠放/方位之前判断，否则「蓝色区域」里的「蓝」会被当成蓝色方块
+    zone_name, rest = parse_zone(instruction)
+    if zone_name:
+        if not zones or zone_name not in zones:
+            print("   场景里没有 %s 区域，这条指令做不了" % zone_name)
+            return []
+        zone = zones[zone_name]
+        low_rest = rest.strip()
+        hits_z = []
+        for color, words in COLOR_WORDS.items():
+            pos = [low_rest.find(w) for w in words if low_rest.find(w) >= 0]
+            if pos and color in found:
+                hits_z.append((min(pos), color))
+        hits_z.sort()
+        if hits_z:
+            colors = [c for _, c in hits_z]
+        else:
+            colors = [c for c in found if not in_zone(found[c], zone)]
+        colors = colors[:MAX_TASKS]
+        print("   区域任务：%s → %s 区域"
+              % ("、".join(colors) if colors else "（没有要搬的）", zone_name))
+        return to_tasks([{"pick": c, "zone": zone_name} for c in colors],
+                        found, None, None, zones=zones)
+
     low = instruction.lower()
     hits = []
     for color, words in COLOR_WORDS.items():
@@ -516,12 +655,14 @@ def look_only(model, data):
     return found, img, Xw, Yw
 
 
-def think(instruction, found, img, Xw, Yw, memory_text=""):
+def think(instruction, found, img, Xw, Yw, memory_text="", zones=None):
     """第 2 步：根据照片 + 指令出任务表 → 返回 (任务表, 方案来源)。
     云端大模型调用要几秒，所以单独拆出来：
     pick_live.py 可以先把 MuJoCo 窗口打开，再调这个，等模型时窗口已经看得见。
     memory_text：会话记忆给的简短历史（上一句做什么、搬过哪块），只作上下文，
-    方块当前位置一律以本次照片为准。"""
+    方块当前位置一律以本次照片为准。
+    zones：桌角区域 {颜色: {"center","half","bbox"}}（look.zones_from_model 读出来），
+    指令说「放到蓝色区域」时用来排落点。"""
     if img is None:
         return [], "拍照失败"
     if not found:
@@ -530,7 +671,7 @@ def think(instruction, found, img, Xw, Yw, memory_text=""):
     cfg = _api_config()
     mode = os.environ.get("SIM_BRAIN", "auto").strip().lower()   # auto / cloud / rule
     prompt = PROMPT % (img.shape[1], img.shape[0],
-                       "、".join(found.keys()), instruction)
+                       "、".join(found.keys()), zones_text(zones), instruction)
     if memory_text:
         prompt += "\n\n补充上下文（只作参考，物体当前位置以这张照片为准）：\n" + memory_text
     tasks = []
@@ -545,7 +686,7 @@ def think(instruction, found, img, Xw, Yw, memory_text=""):
             plan = _extract_plan(text)
             if plan is not None:
                 print("按模型给的方案换算（这一步是我们在算）：")
-                tasks = to_tasks(plan, found, Xw, Yw)
+                tasks = to_tasks(plan, found, Xw, Yw, zones=zones)
                 if tasks:
                     source = "云端视觉模型 " + cfg[2]
             else:
@@ -553,19 +694,20 @@ def think(instruction, found, img, Xw, Yw, memory_text=""):
         except Exception as exc:
             print("调用云端视觉模型失败：%s" % exc)
 
-    # ③ 规则版兜底：认颜色 + 认方位（左边/右边/旁边），自己算距离
+    # ③ 规则版兜底：认颜色 + 认方位（左边/右边/旁边 / 区域 / 叠放），自己算距离
     if not tasks:
-        print("用规则版大脑：按指令里的颜色和方位（左边/右边/旁边）找位置")
-        tasks = rule_plan(found, instruction)
+        print("用规则版大脑：按指令里的颜色、方位（左边/右边/旁边）或区域找位置")
+        tasks = rule_plan(found, instruction, zones=zones)
         source = "规则版（认颜色和方位，但不靠大模型）"
     return tasks, source
 
 
-def make_plan(model, data, instruction, memory_text=""):
+def make_plan(model, data, instruction, memory_text="", zones=None):
     """看一眼 → 想办法 → 返回 (认出的方块, 照片, 任务表, 方案来自哪里)
     = look_only + think（brain.py 单独跑、或别处调用时用这个就够）"""
     found, img, Xw, Yw = look_only(model, data)
-    tasks, source = think(instruction, found, img, Xw, Yw, memory_text=memory_text)
+    tasks, source = think(instruction, found, img, Xw, Yw,
+                          memory_text=memory_text, zones=zones)
     return found, img, tasks, source
 
 
@@ -581,7 +723,10 @@ if __name__ == "__main__":
     _model = _mj.MjModel.from_xml_path(_model_path)
     _data = _mj.MjData(_model)
     _mj.mj_forward(_model, _data)
-    found_, img_, tasks_, src_ = make_plan(_model, _data, ins)
+    _zones = look.zones_from_model(_model)
+    if _zones:
+        print("桌角区域：%s" % zones_text(_zones))
+    found_, img_, tasks_, src_ = make_plan(_model, _data, ins, zones=_zones)
     if img_ is not None:
         _out_dir = os.path.join(os.path.dirname(_sim_dir), "outputs")
         os.makedirs(_out_dir, exist_ok=True)

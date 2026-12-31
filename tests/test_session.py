@@ -308,7 +308,7 @@ def test_main_runs_queue_and_uses_memory():
 
     P.brain.look_only = lambda model, data: (dict(found), np.zeros((8, 8, 3), np.uint8),
                                              np.zeros((8, 8)), np.zeros((8, 8)))
-    P.brain.think = lambda ins, found_, img, Xw, Yw, memory_text="": (
+    P.brain.think = lambda ins, found_, img, Xw, Yw, memory_text="", zones=None: (
         seen_instructions.append(ins) or
         ([("red", np.array([0.25, 0.0, 0.022]))], "mock"))
 
