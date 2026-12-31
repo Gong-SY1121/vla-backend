@@ -35,12 +35,13 @@ import look     # noqa: E402  真实 look（检验 zones_from_model 与阈值）
 import brain    # noqa: E402
 
 
-# 和 my_scene.xml 一致：zone_blue 在 +y 桌角、zone_red 在 −y 桌角
+# 和 my_scene.xml 一致：两块区域在桌子远端两个角
+# 红色在画面左上角（x 小、y 负），蓝色在画面右上角（x 小、y 正）
 ZONES = {
-    "blue": {"center": (0.355, 0.335), "half": (0.095, 0.065),
-             "bbox": (0.26, 0.45, 0.27, 0.40)},
-    "red":  {"center": (0.355, -0.335), "half": (0.095, 0.065),
-             "bbox": (0.26, 0.45, -0.40, -0.27)},
+    "blue": {"center": (-0.27, 0.54), "half": (0.095, 0.065),
+             "bbox": (-0.365, -0.175, 0.475, 0.605)},
+    "red":  {"center": (-0.27, -0.54), "half": (0.095, 0.065),
+             "bbox": (-0.365, -0.175, -0.605, -0.475)},
 }
 
 # 初始 6 块方块都在桌面中间，不在任何区域里
@@ -66,8 +67,8 @@ def test_zones_from_model():
     class FakeModel:
         ngeom = 4
         geom_pos = np.array([[0.05, 0.0, -0.02],
-                             [0.355, 0.335, 0.0006],
-                             [0.355, -0.335, 0.0006],
+                             [-0.27, 0.54, 0.0006],
+                             [-0.27, -0.54, 0.0006],
                              [0.10, 0.0, 0.0]])
         geom_size = np.array([[0.42, 0.62, 0.02],
                               [0.095, 0.065, 0.0006],
@@ -77,12 +78,42 @@ def test_zones_from_model():
     names = {0: "table_top", 1: "zone_blue", 2: "zone_red", 3: "cube_red"}
     z = look.zones_from_model(FakeModel(), name_of=lambda gid: names.get(gid, ""))
     assert set(z) == {"blue", "red"}, z
-    assert np.allclose(z["blue"]["center"], (0.355, 0.335))
+    assert np.allclose(z["blue"]["center"], (-0.27, 0.54))
     assert np.allclose(z["blue"]["half"], (0.095, 0.065))
-    assert np.allclose(z["blue"]["bbox"], (0.26, 0.45, 0.27, 0.40))
-    assert np.allclose(z["red"]["bbox"], (0.26, 0.45, -0.40, -0.27))
+    assert np.allclose(z["blue"]["bbox"], (-0.365, -0.175, 0.475, 0.605))
+    assert np.allclose(z["red"]["bbox"], (-0.365, -0.175, -0.605, -0.475))
     # 没有 zone_* 的模型 → 空字典（没有区域的旧场景也能正常跑）
     assert look.zones_from_model(FakeModel(), name_of=lambda gid: "table_top") == {}
+
+
+def test_zones_inside_look_view_and_work_area():
+    """两块区域（含整块色板）必须同时满足：
+    ① 在俯视相机 LOOK_CAM 的视野里（不然搬进区域的方块下一句拍不到）；
+    ② 在 look 的 3D 工作区 WORK_X/Y 里（不然检测会把它过滤掉）；
+    ③ 在桌面范围内（x −0.37~0.47，y ±0.62），色板不悬空。"""
+    cam = look.LOOK_CAM
+    az, el = np.radians(cam["azimuth"]), np.radians(cam["elevation"])
+    fwd = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+    pos = np.asarray(cam["lookat"], float) - float(cam["distance"]) * fwd
+    right = np.cross(fwd, [0.0, 0.0, 1.0])
+    right /= np.linalg.norm(right)
+    up = np.cross(right, fwd)
+    fy = (look.LOOK_H / 2.0) / np.tan(np.radians(45.0) / 2.0)   # fovy=45°，方形像素 fx=fy
+    fx = fy
+    for color, zone in ZONES.items():
+        x0, x1, y0, y1 = zone["bbox"]
+        assert -0.37 - 1e-9 <= x0 and x1 <= 0.47 + 1e-9, (color, zone["bbox"])
+        assert -0.62 - 1e-9 <= y0 and y1 <= 0.62 + 1e-9, (color, zone["bbox"])
+        assert look.WORK_X[0] <= x0 and x1 <= look.WORK_X[1], (color, look.WORK_X)
+        assert look.WORK_Y[0] <= y0 and y1 <= look.WORK_Y[1], (color, look.WORK_Y)
+        for x in (x0, x1):
+            for y in (y0, y1):
+                v = np.array([x, y, 0.0]) - pos
+                d = float(np.dot(v, fwd))
+                u_px = look.LOOK_W / 2.0 + fx * float(np.dot(v, right)) / d
+                v_px = look.LOOK_H / 2.0 - fy * float(np.dot(v, up)) / d
+                assert 0.0 <= u_px <= look.LOOK_W, (color, x, y, u_px)
+                assert 0.0 <= v_px <= look.LOOK_H, (color, x, y, v_px)
 
 
 def test_zone_z_filter_threshold():
@@ -170,7 +201,8 @@ def test_to_tasks_zone_single_and_missing():
 
 def test_to_tasks_zone_skip_inside():
     found2 = dict(FOUND)
-    found2["green"] = np.array([0.36, 0.33, 0.022])       # 绿块已经在蓝区里
+    bx, by = ZONES["blue"]["center"]
+    found2["green"] = np.array([bx + 0.01, by - 0.01, 0.022])   # 绿块已经在蓝区里
     t = brain.to_tasks([{"pick": "green", "zone": "blue"},
                         {"pick": "red", "zone": "blue"}],
                        found2, None, None, zones=ZONES)
@@ -180,12 +212,13 @@ def test_to_tasks_zone_skip_inside():
 def test_to_tasks_zone_avoids_staying_block():
     # 蓝区中心放着一块不会被搬走的绿块：red 的落点不能压在它上面
     found2 = dict(FOUND)
-    found2["green"] = np.array([0.355, 0.335, 0.022])
+    bx, by = ZONES["blue"]["center"]
+    found2["green"] = np.array([bx, by, 0.022])
     t = brain.to_tasks([{"pick": "red", "zone": "blue"}], found2, None, None, zones=ZONES)
     assert [c for c, _ in t] == ["red"]
     d = t[0][1]
-    dx = abs(d[0] - 0.355)
-    dy = abs(d[1] - 0.335)
+    dx = abs(d[0] - bx)
+    dy = abs(d[1] - by)
     assert max(dx, dy) >= 2 * CUBE_HALF + 0.004 - 1e-9, (dx, dy)
 
 

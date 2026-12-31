@@ -188,7 +188,7 @@ vla-backend/
 │   ├── test_collision_watch.py 擦碰监测逻辑的纯 numpy 单测（7 例）
 │   ├── test_stack.py          叠放任务换算 + 叠放落点高度的 mock 单测（11 例）
 │   ├── test_session.py        会话记忆 + 连续指令 + 多句主循环的 mock 单测（10 例）
-│   ├── test_zones.py          桌角区域（红/蓝区域）解析、排落点与检测高度的 mock 单测（14 例）
+│   ├── test_zones.py          桌角区域（红/蓝区域）解析、排落点、视野覆盖与检测高度的 mock 单测（15 例）
 │   └── test_vision_agent.py   单次调用 VisionAgent 的小脚本
 ├── docs/figures/              README 引用的结果图（3D 定位效果图）
 ├── outputs/                   运行生成物（look.png、look3d_*.png/gif 等，已忽略）
@@ -396,9 +396,10 @@ python tests/test_stack.py            # 11 个 mock 单测（落点几何、规�
 
 ### 桌角区域（红色区域 / 蓝色区域）
 
-`my_scene.xml` 在桌子两个远角各贴了一块薄色板（只做标记、不参与碰撞）：
+`my_scene.xml` 在桌子**远端两个角**各贴了一块薄色板（只做标记、不参与碰撞）：画面里**红色在左上角、蓝色在右上角**（靠近机械臂底座那一侧的两个角）：
 
-- `zone_blue`：x 0.26~0.45，y 0.27~0.40；`zone_red`：x 0.26~0.45，y −0.40~−0.27（都在俯视相机和机械臂可达范围内）；
+- `zone_red`：x −0.365~−0.175，y −0.605~−0.475（左上角）；`zone_blue`：x −0.365~−0.175，y 0.475~0.605（右上角）；
+- 为了搬进远端桌角后下一句还能拍到方块，俯视相机 `look.LOOK_CAM` 改成 `lookat=(0.08, 0, 0.02)`、`distance=1.62`（竖直覆盖 ±0.67m），`look.WORK_X/Y` 扩到覆盖整张桌面 `(-0.38, 0.47) / (-0.61, 0.61)`；区域色板仍靠 `ZONE_Z_MAX` 高度门槛和方块区分；
 - 6 块方块都移到桌面中间（y 在 ±0.17 内），避免压住区域；每块区域按 3×2 网格正好放 6 块方块；
 - **同色干扰**：区域和红/蓝方块同色，所以 `look.detect_verbose` 加了高度门槛 `ZONE_Z_MAX = 0.012m`（色板顶面 ≈1.2mm、方块顶面 44mm），同色色板不会被当成方块，放进区域里的方块照样能检测；
 - **大脑**：`look.zones_from_model()` 从模型里读 `zone_<颜色>` 的区域范围；`brain` 支持模型写法 `{"pick":"red","zone":"blue"}` / `{"pick":"all","zone":"blue"}`，以及规则版说法「放到蓝色区域 / 红色区域 / 红区 / blue zone」。区域里按 0.055m 网格自动排出落点（方块整体在区域内、互不重叠），会避开区域里不会被搬走的方块；已经在区域里的方块直接跳过；
@@ -407,7 +408,7 @@ python tests/test_stack.py            # 11 个 mock 单测（落点几何、规�
 ```bash
 bash sim/scripts/pick_live.sh "把所有方块放到蓝色区域"
 bash sim/scripts/pick_live.sh "把红色方块放到蓝色区域；把蓝色方块放到红色区域"
-python tests/test_zones.py    # 14 个 mock 单测（区域解析、3×2 排布、容量/占用、规则版中英文、不破坏叠放/方位）
+python tests/test_zones.py    # 15 个 mock 单测（区域解析、3×2 排布、容量/占用、规则版中英文、不破坏叠放/方位、相机视野覆盖）
 ```
 
 ### 会话记忆与连续指令（`sim/sim_memory.py`）
