@@ -282,7 +282,7 @@ def test_rule_plan_other_instructions_with_zones():
     # 叠放
     t = brain.rule_plan(FOUND, "把红色方块放到蓝色方块上面", zones=ZONES)
     assert [c for c, _ in t] == ["red"]
-    assert abs(t[0][1][2] - 0.078) < 1e-6
+    assert abs(t[0][1][2] - (0.022 + brain.CUBE_H + brain.STACK_CLEAR)) < 1e-6
     # 方位
     t = brain.rule_plan(FOUND, "把红色方块放到蓝色方块旁边", zones=ZONES)
     assert [c for c, _ in t] == ["red"]

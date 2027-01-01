@@ -45,31 +45,33 @@
     <!-- 彩色小方块：全部摆在桌面上(z=0.022 是方块半高，正好落在桌面 z=0)，且都在 x<0.44 的可达区内；
          6 块都摆在桌面中间（y 在 ±0.17 内），避开两个桌角区域，便于测试「搬进区域」。
          默认就带水平旋转（quat = 绕 z 轴转 yaw）：red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°，
-         这样默认场景就能看出 6-DoF 抓取时夹爪两指跟着方块转角走 -->
+         这样默认场景就能看出 6-DoF 抓取时夹爪两指跟着方块转角走。
+         每个方块加摩擦/接触参数：friction="2.0 0.02 0.001"（滑动摩擦 1.0→2.0）、condim="4"
+         （加扭转摩擦、系数 0.02）——夹爪夹住后不易打滑，手腕转向时方块也不易在指间打转/甩脱 -->
     <!-- 全部带 free joint：会被重力、接触影响，夹爪才抓得动 -->
     <body name="cube_red" pos="0.40 0.00 0.022" quat="0.9659 0 0 0.2588">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_red"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_red"/>
     </body>
     <body name="cube_blue" pos="0.35 0.17 0.022" quat="0.9848 0 0 0.1736">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_blue"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_blue"/>
     </body>
     <body name="cube_green" pos="0.35 -0.17 0.022" quat="0.9239 0 0 0.3827">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_green"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_green"/>
     </body>
     <body name="cube_cyan" pos="0.27 0.17 0.022" quat="0.9848 0 0 -0.1736">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_cyan"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_cyan"/>
     </body>
     <body name="cube_purple" pos="0.27 -0.17 0.022" quat="0.9537 0 0 0.3007">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_purple"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_purple"/>
     </body>
     <body name="cube_yellow" pos="0.27 0.00 0.022">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_yellow"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_yellow"/>
     </body>
   </worldbody>
 </mujoco>

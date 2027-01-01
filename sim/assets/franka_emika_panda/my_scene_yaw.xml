@@ -41,30 +41,31 @@
     <geom name="zone_red"  pos="-0.24 -0.48 0.0006" size="0.13 0.14 0.0006" type="box"
           material="c_red"  contype="0" conaffinity="0"/>
 
-    <!-- 彩色小方块：位置在桌面中间，各自绕 z 轴转了 yaw（red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°） -->
+    <!-- 彩色小方块：位置在桌面中间，各自绕 z 轴转了 yaw（red 30° / blue 20° / green 45° / cyan −20° / purple 35° / yellow 0°）
+         摩擦 friction="2.0 0.02 0.001" + condim="4" 增高抓取摩擦/扭转摩擦（细则见 my_scene.xml） -->
     <body name="cube_red" pos="0.40 0.00 0.022" quat="0.9659 0 0 0.2588">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_red"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_red"/>
     </body>
     <body name="cube_blue" pos="0.35 0.17 0.022" quat="0.9848 0 0 0.1736">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_blue"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_blue"/>
     </body>
     <body name="cube_green" pos="0.35 -0.17 0.022" quat="0.9239 0 0 0.3827">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_green"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_green"/>
     </body>
     <body name="cube_cyan" pos="0.27 0.17 0.022" quat="0.9848 0 0 -0.1736">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_cyan"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_cyan"/>
     </body>
     <body name="cube_purple" pos="0.27 -0.17 0.022" quat="0.9537 0 0 0.3007">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_purple"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_purple"/>
     </body>
     <body name="cube_yellow" pos="0.27 0.00 0.022">
       <joint type="free"/>
-      <geom type="box" size="0.022 0.022 0.022" material="c_yellow"/>
+      <geom type="box" size="0.022 0.022 0.022" friction="2.0 0.02 0.001" condim="4" material="c_yellow"/>
     </body>
   </worldbody>
 </mujoco>

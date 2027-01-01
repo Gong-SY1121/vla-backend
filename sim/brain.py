@@ -109,19 +109,18 @@ _ZONE_RE = re.compile(r"(红|蓝|red|blue)\s*色?\s*(?:的)?\s*(?:区域|区|zon
 # 叠放（把一块放到另一块正上方）：只支持单层，底下方块必须本来就在桌面上。
 CUBE_H = 2.0 * look.CUBE_HALF  # 方块高度（米）= 0.044
 STACK_CLEAR = 0.004            # 松爪前被搬方块底部离下方方块顶面的余量（米）
-GRASP_DZ = 0.008               # 与 pick_live.GRASP_DZ 保持一致：捏合中心比物体中心高 8mm
 
 
 def stack_drop(ref_center, clearance=STACK_CLEAR):
-    """由底下方块中心算出「叠放落点」（= make_phases 里 move 的捏合中心目标）。
+    """由底下方块中心算出「叠放落点」（方块中心应停的位置，不是捏合中心）。
 
-    方块中心应停在 ref_center.z + CUBE_H（底面刚好贴住下方顶面）再向上留 clearance，
-    而夹爪捏合中心比被夹方块中心高 GRASP_DZ，所以捏合中心目标 =
-    ref_center.z + CUBE_H + clearance + GRASP_DZ。
+    方块底面应停在下方顶面（ref_center.z + CUBE_H/2）上方 clear，所以方块中心
+    z = ref_center.z + CUBE_H + clearance（= 0.022 + 0.044 + 0.004 = 0.070）。
+    pick_live.make_phases 放的时候再把捏合中心放到 drop + GRASP_DZ。
     返回 np.array([x, y, z])（x/y 用底下方块中心，叠在正上方）。
     """
     x, y, z = (float(ref_center[0]), float(ref_center[1]), float(ref_center[2]))
-    return np.array([x, y, z + CUBE_H + clearance + GRASP_DZ])
+    return np.array([x, y, z + CUBE_H + clearance])
 
 # 照片上的方向 → 桌面坐标该往哪边偏。
 # 实测：照片上 u 变大 → x 变大；照片上 v 变大 → y 变小。

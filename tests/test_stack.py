@@ -1,7 +1,7 @@
 """test_stack.py —— 叠放（把一块放到另一块正上方）的纯逻辑测试，不需要 MuJoCo。
 
 用 mock 顶替 mujoco / look，只测 brain.task 换算与 pick_live 阶段高度：
-  1. 云端 plan {"pick":"red","on":"blue"} → 落点 x/y = 蓝色中心，z = 蓝顶 + 半块高 + 余量 + 抓取偏差
+  1. 云端 plan {"pick":"red","on":"blue"} → 落点 x/y = 蓝色中心，z = 蓝块中心 + 方块高 + 余量（被搬方块中心）
   2. 规则版 "把红色方块放到蓝色方块上面" 得到同样的落点
   3. 方位词指令（左边/右边）和普通指令不受影响
   4. 各种非法/不可行叠放被跳过（叠自己、底座被搬走、底座不存在、同底座叠两块）
@@ -50,7 +50,8 @@ FOUND = {
     "yellow": np.array([0.29,  0.00, 0.022]),
 }
 CUBE_H = 2 * 0.022
-EXPECT_Z = 0.022 + CUBE_H + brain.STACK_CLEAR + brain.GRASP_DZ   # 0.078
+# stack_drop 返回的是「被搬方块中心」应到的位置（桌面块顶面 0.044 + 余量 0.004 + 半高 0.022）
+EXPECT_Z = FOUND["blue"][2] + CUBE_H + brain.STACK_CLEAR   # 0.070
 
 
 def test_to_tasks_stack_geometry():
@@ -61,11 +62,10 @@ def test_to_tasks_stack_geometry():
     assert color == "red"
     assert np.allclose(drop[:2], FOUND["blue"][:2], atol=1e-6)
     assert abs(drop[2] - EXPECT_Z) < 1e-6, drop
-    # 松爪时被搬方块底部 = drop.z - GRASP_DZ - CUBE_HALF，应略高于蓝块顶面
-    bottom = drop[2] - brain.GRASP_DZ - 0.022
+    # 落点 drop 是被搬方块中心：它底面（drop.z - 半高）应略高于蓝块顶面
+    bottom = drop[2] - 0.022
     assert bottom > FOUND["blue"][2] + 0.022, (bottom, FOUND["blue"][2] + 0.022)
-    assert bottom - (FOUND["blue"][2] + 0.022) == brain.STACK_CLEAR or \
-        abs(bottom - (FOUND["blue"][2] + 0.022) - brain.STACK_CLEAR) < 1e-9
+    assert abs(bottom - (FOUND["blue"][2] + 0.022) - brain.STACK_CLEAR) < 1e-9
 
 
 def test_rule_plan_stack():
@@ -150,11 +150,13 @@ def test_make_phases_stack_heights():
     up_pos, _ = P._split_move_arg(by_name["把手抬开"][1])
     assert np.allclose(pre_pos, FOUND["red"] + [0, 0, P.SAFE_H])
     assert np.allclose(carry_pos, drop + [0, 0, P.SAFE_H])
-    assert np.allclose(put_pos, drop)
+    # 下降放置把捏合中心放到 drop + GRASP_DZ：方块中心正好落在 drop
+    assert np.allclose(put_pos, drop + [0, 0, P.GRASP_DZ])
     assert np.allclose(up_pos, drop + [0, 0, P.SAFE_H])
     # 松爪瞬间被夹方块底部（中心 = 捏合点 - GRASP_DZ，半高 0.022）应高于蓝块顶面（0.044）
     release_bottom = put_pos[2] - P.GRASP_DZ - 0.022
     assert release_bottom > FOUND["blue"][2] + 0.022
+    assert abs(release_bottom - (FOUND["blue"][2] + 0.022) - brain.STACK_CLEAR) < 1e-9
     print("  松爪时被夹方块底面 z=%.3f，蓝块顶面 z=%.3f，余量 %.1f mm"
           % (release_bottom, FOUND["blue"][2] + 0.022,
              (release_bottom - (FOUND["blue"][2] + 0.022)) * 1000))

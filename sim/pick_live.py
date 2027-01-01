@@ -98,7 +98,15 @@ def report_phase(phase_i):
 
 # ---------- 参数 ----------
 TIP = 0.103                     # 手腕到手指间的距离（米）
-K_GRIP = 10.0                   # 夹爪刚度放大倍数（默认太软，约 2N，放大到 20N 量级）
+# 夹爪夹持力：actuator8 是按「腱长度」做比例伺服，刚度 = 100*K_GRIP（N/m）。
+# 夹 44mm 方块时两指各张开约 20.5mm，单指法向力 ≈ 0.5*100*K_GRIP*0.0205 ≈ K_GRIP N，
+# 两指合计 ≈ 2*K_GRIP N（方块重量只有 ~0.83N）。之前 K=10 时单指仅 ~10N，
+# 搬运/高空转向时方块容易打滑掉落；提到 20（单指 ~20N、两指 ~41N）。
+# 想再调大可直接设环境变量，例如 SIM_GRIP=30 bash sim/scripts/pick_live.sh
+try:
+    K_GRIP = max(1.0, float(os.environ.get("SIM_GRIP", "20")))
+except ValueError:
+    K_GRIP = 20.0
 HOME = np.array([0.0, -0.3, 0.0, -1.6, 0.0, 1.6, 0.785])   # 机械臂初始姿态
 
 # 一句话指令：给"大脑"听的话。命令行里另外写一句（bash pick_live.sh "..."）可以临时覆盖。
@@ -130,7 +138,7 @@ R_DES = np.array([[-1.0, 0.0, 0.0],
                   [0.0, 0.0, -1.0]])
 
 MAX_RETRY = 2                  # 抓空时最多自动重试几次
-GRASP_DZ = 0.008               # 抓取时捏合中心比物体中心高多少（沿用旧版的手指抓上半部）
+GRASP_DZ = 0.002               # 抓取时捏合中心比物体中心高多少（2mm：让指尖垫夹在方块高度正中，全接触、受力对称）
 SAFE_H = 0.20                  # 高空转移/转动姿态的安全高度（捏合中心相对物体中心抬高多少）
 
 
@@ -215,8 +223,9 @@ def make_phases(tasks, grasps=None):
             center, R_pick = np.asarray(g[0], float), np.asarray(g[1], float).reshape(3, 3)
         else:
             center, R_pick = CUBES[color].copy(), R_DES
-        # 抓取点 = 物体中心再抬高 GRASP_DZ（沿用旧版手指抓物体上半部的习惯，
-        # 避免手指尖贴着桌面）；预抓/抬起保持同一姿态，只沿世界 +z 抬高。
+        # 抓取点 = 物体中心再抬高 GRASP_DZ（2mm）：指尖垫夹在方块高度正中，
+        # 上下对称受力、接触面积最大，不会像只夹上半边那样产生下坠/翻转力矩。
+        # 预抓/抬起保持同一姿态，只沿世界 +z 抬高。
         pick_pt = center + np.array([0.0, 0.0, GRASP_DZ])
         # 先升到「高空安全高度」再转姿态 + 水平移动，最后垂直下降到抓取点：
         # 姿态旋转（yaw 对齐）只发生在高空，避免在低空/邻块旁边甩手腕扫到别的方块。
@@ -230,7 +239,10 @@ def make_phases(tasks, grasps=None):
             ("检查是否夹住", 0.05, "check", 0.008),
             ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, SAFE_H]), R_pick)),
             ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
-            ("下降放置", 1.0, "move", (drop + np.array([0.0, 0.0, 0.00]), R_DES)),
+            # 落点 drop 表示「方块中心应到的位置」；松爪时捏合中心 = drop + GRASP_DZ
+            # （方块中心比捏合中心低 GRASP_DZ）。旧版这里没加 GRASP_DZ，捏合中心直接
+            # 降到 0.022 会把手里方块往桌面里压 8mm，被桌面顶回去时容易滑脱。
+            ("下降放置", 1.0, "move", (drop + np.array([0.0, 0.0, GRASP_DZ]), R_DES)),
             ("松爪", 0.7, "grip", 255.0),
             ("等方块站稳", 0.4, "hold", None),
             ("把手抬开", 1.0, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),

@@ -87,7 +87,7 @@ def test_memory_corrupt_file_tolerated():
 
 def test_record_aborted_and_skipped():
     m = sim_memory.SessionMemory(None)
-    m.record("把红色放到蓝色上面", "云端", [("red", np.array([0.37, 0.18, 0.078]))],
+    m.record("把红色放到蓝色上面", "云端", [("red", np.array([0.37, 0.18, 0.070]))],
              aborted=True, note="连续抓空，提前中止")
     h = m.history[-1]
     assert h["ok"] is False and "连续抓空" in h["note"]
