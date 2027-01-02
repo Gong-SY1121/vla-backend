@@ -4,13 +4,16 @@
   1. make_phases：两段大范围移动（伸向方块上方 / 平移搬运）变成 jmove，且后面紧跟
      要试跑验证的直线 move（垂直下降 / 下降放置）；直线段本身仍是 move
   2. _motion_seeds：腰转向目标方位 / 腰转+手腕反转两个种子算得对，且改了 qpos 会还原
-  3. plan_joint_move 的选择逻辑：优先「跟随试跑通过 + 路径高度够」里最近的那个，
-     其次优先跟随试跑，再次路径高度；常规预位下不去时改用低空预位；没有候选解时返回 None
+  3. plan_joint_move 的选择逻辑：优先「跟随试跑通过 + 姿态不甩腕 + 路径高度够」里最近的那个，
+     其次优先跟随试跑/姿态/路径高度；常规预位下不去时改用低空预位；没有候选解时返回 None
+  3b. _ik_candidates：窄解区里固定种子不中时继续补抽随机种子
   4. _joint_path_min_z：关节插值路径上捏合点最低高度
+  4b. _joint_path_orient_dev / _joint_path_peak_rates：路径上手掌握姿偏离与峰值线/角速度
   5. run_loop 执行 jmove：关节角从当前角平滑插值到规划解（无逐帧 IK、无跳变），
      并把紧随其后的 move 目标交给规划器做跟随试跑；关节变化大时按速度上限自动拉长时长
   6. _limit_joint_step：逐帧 IK 在奇异/限位处跳变时按每帧上限限幅，防止甩飞方块
-  7. jmove 关节变化大时按时长限速（按峰值速度上限自动拉长阶段时长）
+  7. jmove 关节变化大时按时长限速（按峰值速度上限自动拉长阶段时长，含手掌线速度/角速度）
+  8. 规划会避开「中途翻腕/甩腕 180°」的候选解，改选姿态平稳的；线速度超限会拉长搬运时长
 
 运行：python tests/test_motion.py
 """
@@ -131,9 +134,10 @@ def test_motion_seeds_waist_rotation():
 
 
 # ---------- 3. plan_joint_move 的选择逻辑 ----------
-def _plan_with(monkeypatch_pairs, candidates):
-    """注入假的 _ik_candidates / _joint_path_min_z / _track_ok 测选择逻辑。"""
-    orig = (P._ik_candidates, P._joint_path_min_z, P._track_ok)
+def _plan_with(monkeypatch_pairs, candidates, dev_map=None, follow=True):
+    """注入假的 _ik_candidates / _joint_path_min_z / _joint_path_orient_dev / _track_ok
+    测选择逻辑。dev_map 不给时姿态偏离按 0°（全通过）。"""
+    orig = (P._ik_candidates, P._joint_path_min_z, P._joint_path_orient_dev, P._track_ok)
     z_map, f_map = monkeypatch_pairs
     calls = {"track": []}
 
@@ -143,20 +147,24 @@ def _plan_with(monkeypatch_pairs, candidates):
     def fake_minz(model, data, q_from, q_to, n=24):
         return z_map[id(q_to)]
 
+    def fake_dev(model, data, q_from, q_to, R_from, R_des, n=24):
+        return 0.0 if dev_map is None else dev_map[id(q_to)]
+
     def fake_track(model, data, q_start, target_pos, R_goal, n=50, max_step=0.15):
         calls["track"].append((id(q_start), np.asarray(target_pos, float).copy()))
         return f_map[id(q_start)]
 
     P._ik_candidates = fake_cands
     P._joint_path_min_z = fake_minz
+    P._joint_path_orient_dev = fake_dev
     P._track_ok = fake_track
     try:
         q_out = P.plan_joint_move(_FakeModel(), _FakeData(), np.zeros(7),
                                   np.array([0.2, 0.0, 0.2]), P.R_DES,
-                                  follow_pos=np.array([0.2, 0.0, 0.02]),
+                                  follow_pos=np.array([0.2, 0.0, 0.02]) if follow else None,
                                   follow_R=P.R_DES)
     finally:
-        P._ik_candidates, P._joint_path_min_z, P._track_ok = orig
+        P._ik_candidates, P._joint_path_min_z, P._joint_path_orient_dev, P._track_ok = orig
     return q_out, calls
 
 
@@ -197,18 +205,57 @@ def test_plan_joint_move_low_approach_fallback():
     qa = np.full(7, 0.1)   # 高空预位候选：跟随失败
     qb = np.full(7, 0.2)   # 低空预位候选：跟随通过
     seen_z = []
-    orig = (P._ik_candidates, P._joint_path_min_z, P._track_ok)
+    orig = (P._ik_candidates, P._joint_path_min_z, P._joint_path_orient_dev, P._track_ok)
     P._ik_candidates = lambda m, d, target, R, q_cur, **kw: (
         seen_z.append(float(target[2])), [qa] if target[2] > 0.16 else [qb])[1]
     P._joint_path_min_z = lambda m, d, q_from, q_to, n=24: 0.2
+    P._joint_path_orient_dev = lambda m, d, q_from, q_to, R_from, R_des, n=24: 0.0
     P._track_ok = lambda m, d, q_start, target_pos, R_goal, n=50, max_step=0.15: q_start is qb
     try:
         q = P.plan_joint_move(model, data, np.zeros(7), np.array([0.2, 0.0, 0.22]), P.R_DES,
                               follow_pos=np.array([0.2, 0.0, 0.02]), follow_R=P.R_DES)
     finally:
-        P._ik_candidates, P._joint_path_min_z, P._track_ok = orig
+        P._ik_candidates, P._joint_path_min_z, P._joint_path_orient_dev, P._track_ok = orig
     assert q is qb
     assert seen_z == [0.22, P.LOW_APPROACH_Z], seen_z
+
+
+def test_ik_candidates_keeps_searching_when_hard():
+    """固定种子一个都不中（窄解区）时，会继续补抽随机种子直到找到解；找不到就返回空。"""
+    model = _FakeModel()
+    model.jnt_range = np.array([[-2.9, 2.9]] * 7, float)
+    data = _FakeData()
+    orig = (P._ik_solve, P._motion_seeds, P.pinch)
+    P.pinch = lambda m, d: np.zeros(3)
+    P._motion_seeds = lambda m, d, q_cur, target: [np.zeros(7)] * 3
+    calls = {"n": 0}
+
+    def fake_ik(m, d, target, R_des, q_start, iters=200):
+        calls["n"] += 1
+        # 前 11 个固定种子全不收敛；之后随机种子只有 q_start[0] > 0.999 才收敛
+        if calls["n"] > 11 and float(q_start[0]) > 0.999:
+            return np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), True, 1e-5, 1e-5
+        return np.zeros(7), False, 1.0, 1.0
+
+    P._ik_solve = fake_ik
+    try:
+        out = P._ik_candidates(model, data, np.array([0.2, 0.0, 0.2]), P.R_DES,
+                               np.zeros(7), n_random=2, keep=1, max_random=40)
+    finally:
+        P._ik_solve, P._motion_seeds, P.pinch = orig
+    assert len(out) == 1 and np.allclose(out[0], [0.5, 0, 0, 0, 0, 0, 0])
+    assert calls["n"] > 11        # 确实补抽了随机种子
+    # 怎么抽都解不出来 -> 返回空列表（不会死循环）
+    orig = (P._ik_solve, P._motion_seeds, P.pinch)
+    P.pinch = lambda m, d: np.zeros(3)
+    P._motion_seeds = lambda m, d, q_cur, target: [np.zeros(7)] * 3
+    P._ik_solve = lambda *a, **k: (np.zeros(7), False, 1.0, 1.0)
+    try:
+        out = P._ik_candidates(model, data, np.array([0.2, 0.0, 0.2]), P.R_DES,
+                               np.zeros(7), n_random=2, keep=1, max_random=5)
+    finally:
+        P._ik_solve, P._motion_seeds, P.pinch = orig
+    assert out == []
 
 
 # ---------- 4. _joint_path_min_z ----------
@@ -232,6 +279,57 @@ def test_joint_path_min_z():
         za = np.zeros(7)
         zb = np.zeros(7)
         assert abs(P._joint_path_min_z(model, data, za, zb, n=10) - 0.15) < 1e-9
+    finally:
+        P._hand_pose = orig
+
+
+def test_plan_joint_move_avoids_wrist_flip():
+    """最近候选解路径上手掌会翻/甩 180°，应跳过它，改选姿态平稳的次近解。"""
+    qa = np.full(7, 0.1)   # 最近，但中途甩腕 179°
+    qb = np.full(7, 0.2)   # 次近，姿态平稳
+    qc = np.full(7, 0.3)
+    q, calls = _plan_with(({id(qa): 0.2, id(qb): 0.2, id(qc): 0.2},
+                           {id(qa): True, id(qb): True, id(qc): True}),
+                          [qa, qb, qc],
+                          dev_map={id(qa): 179.0, id(qb): 12.0, id(qc): 5.0})
+    assert q is qb
+    assert len(calls["track"]) == 2          # 选到 qb 就停，不会再试 qc
+    # 全都不平稳时也不能直接放弃：仍按「跟随 > 姿态 > 高度 > 距离」挑兜底解
+    q, _ = _plan_with(({id(qa): 0.2, id(qb): 0.2}, {id(qa): True, id(qb): True}),
+                      [qa, qb], dev_map={id(qa): 170.0, id(qb): 80.0})
+    assert q is qb
+    # 姿态平稳但跟随失败 vs 跟随通过但姿态差（都超阈值）：优先跟随通过（后续下降不能卡）
+    q, _ = _plan_with(({id(qa): 0.2, id(qb): 0.2}, {id(qa): True, id(qb): False}),
+                      [qa, qb],
+                      dev_map={id(qa): 170.0, id(qb): 0.0},
+                      follow=True)
+    # qa: follow ok、姿态差；qb: follow 差、姿态好 -> 先看 follow -> 选 qa
+    assert q is qa
+
+
+def test_joint_path_orient_and_rates():
+    """_joint_path_orient_dev / _joint_path_peak_rates：用假 FK 验证偏离角度和峰值速率。"""
+    model, data = _FakeModel(), _FakeData()
+    orig = P._hand_pose
+
+    def Rz(a):
+        c, s_ = np.cos(a), np.sin(a)
+        return np.array([[c, -s_, 0.0], [s_, c, 0.0], [0.0, 0.0, 1.0]])
+
+    # 假 FK：捏合点 x = q[1] 米（q[0] 是每单位 1 米…这里用 0.1*q[1]），手掌绕 z 转 q[0] 弧度
+    P._hand_pose = lambda m, d, q: (np.array([0.1 * float(q[1]), 0.0, 0.15]), Rz(float(q[0])))
+    try:
+        q0 = np.zeros(7)
+        q1 = np.zeros(7); q1[0] = np.radians(40.0); q1[1] = 1.0
+        # 期望姿态插值就是绕 z 从 0 到 40°：实际路径完全吻合 -> 偏离 0
+        dev = P._joint_path_orient_dev(model, data, q0, q1, Rz(0.0), Rz(np.radians(40.0)), n=10)
+        assert dev < 1e-6, dev
+        # 目标姿态和起点一样（不转）：路径中途却转到 40° -> 最大偏离 = 40°
+        dev = P._joint_path_orient_dev(model, data, q0, q1, Rz(0.0), Rz(0.0), n=20)
+        assert abs(dev - 40.0) < 0.5, dev
+        v_ps, w_ps = P._joint_path_peak_rates(model, data, q0, q1, n=20)
+        assert abs(v_ps - 0.1) < 1e-6, v_ps                 # 进度走满 1 时捏合点挪 0.1m
+        assert abs(w_ps - np.radians(40.0)) < 0.02, w_ps   # 进度走满 1 时手掌转 40°
     finally:
         P._hand_pose = orig
 

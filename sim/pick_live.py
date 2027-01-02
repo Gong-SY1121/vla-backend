@@ -230,13 +230,19 @@ GRASP_CLEAR_Z = 0.10     # 关节空间移动时捏合点离桌面最低多少�
 LOW_APPROACH_Z = 0.12    # 常规高空预位下不去时的备用预位高度（捏合点绝对 z，仍比桌面方块顶高 7.6cm）
 IK_LIMIT_MARGIN = 0.01   # 规划解离关节限位至少留 0.01 rad，避免贴着限位导致后面走不动
 TRACK_MAX_STEP = 0.15    # 试跑跟踪时单帧允许的最大关节变化（rad）
+ORIENT_MAX_DEV = 35.0    # 关节插值路径上手掌姿态最多偏离「起点→目标姿态插值」多少度（防中途甩腕/翻腕把方块扭掉）
 JMOVE_MAX_SPEED = 1.5    # 关节空间移动时单个关节的峰值速度上限（rad/s）；变化大时自动拉长时长
+JMOVE_V_MAX = 0.50       # 关节空间移动时捏合点峰值线速度上限（m/s）；搬着方块平移别太快
+JMOVE_W_MAX = 1.60       # 关节空间移动时手掌峰值角速度上限（rad/s ≈ 92°/s）；别让手腕转太快把方块拧脱
 MOVE_MAX_STEP = 0.35     # 逐帧 IK 兜底/直线段每帧允许的最大关节指令变化（rad），防奇异跳变甩飞方块
 DROP_DZ_TOL = 0.020      # 夹着方块时，方块中心比「捏合点 - GRASP_DZ」低超过这么多米 -> 判为从夹爪滑落
 DROP_XY_TOL = 0.035      # 方块中心水平偏离捏合点超过这么多米 -> 判为脱手
+SLIP_DZ_TOL = 0.004      # 夹着方块走的时候，方块相对捏合点下沉/侧偏超过这么多米就先报「滑移」预警
+SLIP_XY_TOL = 0.006
 
 # 搬运阶段里要监视「方块还在不在夹爪里」的阶段名
 DROP_WATCH_PHASES = ("抬起", "平移搬运", "下降放置")
+SLIP_WATCH_PHASES = ("抬起", "平移搬运")   # 这两个阶段方块是悬空的，稍微一滑就是真滑了
 
 
 def _cube_drop_check(model, data, color, pinch_p):
@@ -291,8 +297,11 @@ def _motion_seeds(model, data, q_cur, target_pos):
     return [q_cur, waist, waist_yaw]
 
 
-def _ik_candidates(model, data, target_pos, R_des, q_cur, n_random=12, keep=8):
-    """多组种子求 IK，返回一串已收敛且不贴关节限位的解（按离 q_cur 的关节距离从近到远）。"""
+def _ik_candidates(model, data, target_pos, R_des, q_cur, n_random=12, keep=8, max_random=80):
+    """多组种子求 IK，返回一串已收敛且不贴关节限位的解（按离 q_cur 的关节距离从近到远）。
+    先试固定的一批种子（当前姿态 / 腰转 / 腰转+腕转 / 加噪 / n_random 个随机）；
+    如果目标点落在窄解区（比如靠底座的一片死区），这批固定种子可能一个都不中，
+    再补抽随机种子直到凑够 keep 个或抽满 max_random 次。"""
     lo, hi = model.jnt_range[:7, 0], model.jnt_range[:7, 1]
     rng = np.random.default_rng(20260101)   # 固定种子：同样场景每次规划结果一致，便于复现
     bases = _motion_seeds(model, data, q_cur, target_pos)
@@ -303,15 +312,23 @@ def _ik_candidates(model, data, target_pos, R_des, q_cur, n_random=12, keep=8):
     for _ in range(n_random):
         seeds.append(rng.uniform(lo, hi))
     out = []
-    for q0 in seeds:
+
+    def try_seed(q0):
         q, ok, _ep, _er = _ik_solve(model, data, target_pos, R_des, q_start=q0, iters=200)
         if not ok:
-            continue
+            return
         if float(np.min(np.minimum(q - lo, hi - q))) < IK_LIMIT_MARGIN:
-            continue
+            return
         if any(float(np.linalg.norm(q - x)) < 0.25 for x in out):
-            continue
+            return
         out.append(q)
+
+    for q0 in seeds:
+        try_seed(q0)
+    extra = 0
+    while len(out) < keep and extra < max_random:
+        extra += 1
+        try_seed(rng.uniform(lo, hi))
     q_cur = np.asarray(q_cur, float).reshape(7)
     out.sort(key=lambda q: float(np.linalg.norm(q - q_cur)))
     return out[:keep]
@@ -329,6 +346,49 @@ def _joint_path_min_z(model, data, q_from, q_to, n=24):
     if not zs:
         zs = [float(_hand_pose(model, data, q_to)[0][2])]
     return min(zs)
+
+
+def _rot_angle_deg(Ra, Rb):
+    """两个旋转矩阵之间的夹角（度）。"""
+    Re = np.asarray(Ra, float).reshape(3, 3) @ np.asarray(Rb, float).reshape(3, 3).T
+    c = max(-1.0, min(1.0, 0.5 * (float(np.trace(Re)) - 1.0)))
+    return math.degrees(math.acos(c))
+
+
+def _joint_path_orient_dev(model, data, q_from, q_to, R_from, R_des, n=24):
+    """沿关节线性插值路径采样，手掌姿态最多偏离「R_from → R_des 的姿态插值」多少度。
+    为什么要看这个：两个关节角之间直接线性插值，7 个关节一起动，中途手掌可能歪着走、
+    原地转一大圈甚至翻过来 —— 手里夹着方块时这会把方块拧脱/甩掉（只检查捏合点高度不够）。"""
+    q_from = np.asarray(q_from, float).reshape(7)
+    q_to = np.asarray(q_to, float).reshape(7)
+    R_from = np.asarray(R_from, float).reshape(3, 3)
+    R_des = np.asarray(R_des, float).reshape(3, 3)
+    dev_max = 0.0
+    for i in range(n + 1):
+        s = i / float(n)
+        _, R = _hand_pose(model, data, q_from + s * (q_to - q_from))
+        dev_max = max(dev_max, _rot_angle_deg(R, grasp_pose.slerp_rotation(R_from, R_des, s)))
+    return dev_max
+
+
+def _joint_path_peak_rates(model, data, q_from, q_to, n=24):
+    """沿关节线性插值路径采样，返回 (每单位进度 s 的最大捏合点位移 m, 每单位 s 的最大手掌转角 rad)。
+    实际执行时 s 走余弦曲线，峰值 ṡ = π/(2T)，乘上这两个数就是峰值线速度/角速度。"""
+    q_from = np.asarray(q_from, float).reshape(7)
+    q_to = np.asarray(q_to, float).reshape(7)
+    ds = 1.0 / float(n)
+    v_max = 0.0
+    w_max = 0.0
+    p_prev = R_prev = None
+    for i in range(n + 1):
+        s = i / float(n)
+        p, R = _hand_pose(model, data, q_from + s * (q_to - q_from))
+        if p_prev is not None:
+            v_max = max(v_max, float(np.linalg.norm(np.asarray(p) - p_prev)) / ds)
+            w_max = max(w_max, math.radians(_rot_angle_deg(R, R_prev)) / ds)
+        p_prev = np.asarray(p, float).copy()
+        R_prev = np.asarray(R, float).copy()
+    return v_max, w_max
 
 
 def _track_ok(model, data, q_start, target_pos, R_goal, n=50, max_step=TRACK_MAX_STEP):
@@ -354,26 +414,36 @@ def plan_joint_move(model, data, q_cur, target_pos, R_des, follow_pos=None, foll
     target_pos/R_des：这次移动要到的位姿（捏合点 + 手掌姿态）
     follow_pos/follow_R：紧接着要做的直线移动（垂直下降 / 下降放置）；给了就要求
                          从候选解出发能连续跟踪过去。
-    依次优先：跟随试跑通过且路径高度够 > 只过跟随试跑 > 只高度够 > 都不满足；
-    同类里先选路径最低点别太低的、再选离当前关节角最近的。
+    候选解要过三关：①紧跟着的直线能试跑跟踪 ②关节插值途中手掌不甩腕/不翻腕（偏离姿态
+    插值 ≤ ORIENT_MAX_DEV）③途中捏合点不贴桌面（≥ GRASP_CLEAR_Z）。
+    依次优先：三关全过 > 只过跟随试跑 > 只过姿态 > 只过高度 > 都不满足；
+    同类里先选偏离/高度罚分小的、再选离当前关节角最近的。
     常规预位下不去（跟随试跑失败）而目标又高于 LOW_APPROACH_Z 时，自动改用低空预位再规划一次。
     """
     target_pos = np.asarray(target_pos, float).reshape(3)
     R_des = np.asarray(R_des, float).reshape(3, 3)
     follow_R = R_des if follow_R is None else np.asarray(follow_R, float).reshape(3, 3)
     q_cur = np.asarray(q_cur, float).reshape(7)
+    R_from = _hand_pose(model, data, q_cur)[1]        # 起点手掌姿态（当前姿态）
 
     def once(tp):
         best = None
         for q in _ik_candidates(model, data, tp, R_des, q_cur):
             zmin = _joint_path_min_z(model, data, q_cur, q)
             z_ok = zmin >= GRASP_CLEAR_Z
+            dev = _joint_path_orient_dev(model, data, q_cur, q, R_from, R_des)
+            o_ok = dev <= ORIENT_MAX_DEV
             f_ok = True if follow_pos is None else _track_ok(model, data, q, follow_pos, follow_R)
             d = float(np.linalg.norm(q - q_cur))
-            if z_ok and f_ok:
-                return ((0.0, 0.0, d), q)  # 按距离排序的，第一个都通过就是最近的好解
-            # 都同类别时：越贴近高度下限（路径越低）越差，其次才看关节距离
-            score = (0.0 if f_ok else 1.0, max(0.0, GRASP_CLEAR_Z - zmin), d)
+            if z_ok and o_ok and f_ok:
+                return ((0.0, 0.0, 0.0, 0.0, d), q)   # 按距离排序的，第一个三关全过的就是最近的好解
+            # 都同类别时：越贴近高度下限 / 姿态偏得越离谱越差，其次才看关节距离
+            score = (0.0 if f_ok else 1.0,
+                     0.0 if o_ok else 1.0,
+                     0.0 if z_ok else 1.0,
+                     max(0.0, GRASP_CLEAR_Z - zmin)
+                     + max(0.0, dev - ORIENT_MAX_DEV) / 180.0 * 0.05,
+                     d)
             if best is None or score < best[0]:
                 best = (score, q)
         return best
@@ -385,11 +455,13 @@ def plan_joint_move(model, data, q_cur, target_pos, R_des, follow_pos=None, foll
     # 且 0.12m 时手中方块底面仍比桌面方块顶面（0.044）高约 5cm。
     # 只跟着下降目标（follow_pos）才需要这么试。
     if follow_pos is not None and target_pos[2] > LOW_APPROACH_Z + 0.01:
-        if best is None or best[0][0] != 0.0 or best[0][1] > 0.0:
+        all_ok = best is not None and best[0][0] == 0.0 and best[0][1] == 0.0 and best[0][2] == 0.0
+        if not all_ok:
             low_pos = target_pos.copy()
             low_pos[2] = LOW_APPROACH_Z
             best_low = once(low_pos)
-            if best_low is not None and best_low[0][0] == 0.0 and best_low[0][1] == 0.0:
+            if (best_low is not None and best_low[0][0] == 0.0
+                    and best_low[0][1] == 0.0 and best_low[0][2] == 0.0):
                 print("      [规划] 常规预位 z=%.2f 下不去，改用低空预位 z=%.2f m"
                       % (target_pos[2], LOW_APPROACH_Z))
                 return best_low[1]
@@ -553,6 +625,7 @@ def run_loop(model, data, viewer, stop_at_end=False):
     watch = _make_watch(model, data)                             # 可选：擦碰监测
     cur_color = None                # 当前任务要抓的方块颜色（从「伸向 X 上方」阶段名里取）
     drop_warned = False             # 本任务是否已经提示过「方块从夹爪滑落」
+    slip_warned = False             # 本任务是否已经提示过「方块开始相对夹爪滑移」
 
     while viewer.is_running():
         frame_begin = time.perf_counter()
@@ -568,7 +641,7 @@ def run_loop(model, data, viewer, stop_at_end=False):
             entering = True
             jm_q0 = jm_goal = jm_dur = None
             clamp_warned = False
-            cur_color, drop_warned = None, False
+            cur_color, drop_warned, slip_warned = None, False, False
             set_status(state="running", stage=PHASES[0][0], progress=0.0,
                        message="已点 Reset，从头重演")
 
@@ -601,9 +674,9 @@ def run_loop(model, data, viewer, stop_at_end=False):
                 # 进入下一块时重置掉落提示，后面「抬起 / 平移搬运 / 下降放置」会盯着它还在不在夹爪里。
                 if name.startswith("伸向 ") and len(name.split()) > 1:
                     cur_color = name.split()[1]
-                    drop_warned = False
+                    drop_warned, slip_warned = False, False
                 elif name.startswith("准备") or name.startswith("结束"):
-                    cur_color, drop_warned = None, False
+                    cur_color, drop_warned, slip_warned = None, False, False
 
                 # 检查阶段：进入时读一次手指实际开口，判断夹没夹到东西
                 if kind == "check":
@@ -654,12 +727,19 @@ def run_loop(model, data, viewer, stop_at_end=False):
                         print("      [规划] 没找到合适的关节解，这一段退回逐帧 IK")
                     else:
                         dq_max = float(np.max(np.abs(q_goal - q_now)))
-                        # 余弦插值峰值速度 = Δq * π/(2*时长)；关节变化大时把时长拉长到限速以内
-                        need = dq_max * (0.5 * math.pi) / JMOVE_MAX_SPEED
+                        R_from = _hand_pose(model, data, q_now)[1]
+                        dev = _joint_path_orient_dev(model, data, q_now, q_goal, R_from, R_t)
+                        v_ps, w_ps = _joint_path_peak_rates(model, data, q_now, q_goal)
+                        # 余弦插值峰值速度 = 变化量 * π/(2*时长)；关节/线速度/角速度任一超限就把时长拉长
+                        # （搬着方块走时，线速度和手腕角速度太快会把方块晃掉/拧掉）
+                        need = max(dq_max * (0.5 * math.pi) / JMOVE_MAX_SPEED,
+                                   v_ps * (0.5 * math.pi) / JMOVE_V_MAX,
+                                   w_ps * (0.5 * math.pi) / JMOVE_W_MAX)
                         jm_dur = max(dur, need)
-                        print("      [规划] 关节空间移动：最大关节变化 %.2f rad，用时 %.1f s，路径最低捏合高度 %.2f m"
+                        print("      [规划] 关节空间移动：最大关节变化 %.2f rad，用时 %.1f s，"
+                              "路径最低捏合高度 %.2f m，姿态最大偏离 %.0f°"
                               % (dq_max, jm_dur,
-                                 _joint_path_min_z(model, data, q_now, q_goal)))
+                                 _joint_path_min_z(model, data, q_now, q_goal), dev))
 
 
             s = min(max((data.time - t_start) / dur_eff, 0.0), 1.0)
@@ -703,6 +783,16 @@ def run_loop(model, data, viewer, stop_at_end=False):
             if cur_color and not drop_warned and name in DROP_WATCH_PHASES:
                 pp = pinch(model, data)
                 dropped, cz, dz, dxy = _cube_drop_check(model, data, cur_color, pp)
+                if not dropped and not slip_warned and name in SLIP_WATCH_PHASES and \
+                        (dz > GRASP_DZ + SLIP_DZ_TOL or dxy > SLIP_XY_TOL):
+                    # 只是刚开始滑（还没掉）：把此刻方块相对捏合点偏了多少、手掌歪了多少、指尖开口多少记下来
+                    slip_warned = True
+                    R_hand = data.xmat[model.body("hand").id].reshape(3, 3)
+                    tilt = math.degrees(math.acos(max(-1.0, min(1.0, -float(R_hand[2, 2])))))
+                    print("      [滑移] %s 方块在阶段「%s」相对夹爪滑了：(下移 %.1f mm, 侧偏 %.1f mm)，"
+                          "手掌倾斜 %.0f°，指尖开口 %.1f mm"
+                          % (cur_color, name, (dz - GRASP_DZ) * 1000.0, dxy * 1000.0,
+                             tilt, float(data.qpos[7]) * 1000.0))
                 if dropped:
                     drop_warned = True
                     print("      [掉落] %s 方块在阶段「%s」从夹爪滑落：方块 z=%.3f m，"
