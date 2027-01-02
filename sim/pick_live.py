@@ -150,16 +150,17 @@ def pinch(model, data):
     return data.xpos[model.body("hand").id] + TIP * z_axis
 
 
-def solve_ik(model, data, target, R_des=None, iters=300, lam=0.02):
-    """数值 IK（位置+姿态 6 维阻尼最小二乘）
-    只负责算出 7 个关节的目标角，算完把 data.qpos 还原，不改物理状态。
-    R_des 缺省用模块级 R_DES（指尖垂直向下、两指沿 y 开合）；给矩阵则按该姿态抓。
-    """
+def _ik_solve(model, data, target, R_des=None, q_start=None, iters=300, lam=0.02):
+    """阻尼最小二乘 IK 的单次求解，返回 (q_sol, 是否收敛, 位置误差m, 姿态误差rad)。
+    q_start 给定时从它开始迭代（默认从 data.qpos 当前关节角开始）；算完把 data.qpos 还原。"""
     if R_des is None:
         R_des = R_DES
     R_des = np.asarray(R_des, float).reshape(3, 3)
-    q_keep = data.qpos[:7].copy()#保存初始姿态
     target = np.asarray(target, float)
+    lo, hi = model.jnt_range[:7, 0], model.jnt_range[:7, 1]
+    q_keep = data.qpos[:7].copy()#保存初始姿态
+    if q_start is not None:
+        data.qpos[:7] = np.clip(np.asarray(q_start, float).reshape(7), lo, hi)
 
     jp = np.zeros((3, model.nv))#位置雅可比
     jr = np.zeros((3, model.nv))#姿态雅可比
@@ -186,12 +187,200 @@ def solve_ik(model, data, target, R_des=None, iters=300, lam=0.02):
         J = np.vstack([jp[:, :7], jr[:, :7]])
         e = np.concatenate([ep, er])
         dq = J.T @ np.linalg.solve(J @ J.T + lam ** 2 * np.eye(6), e)
-        data.qpos[:7] = np.clip(data.qpos[:7] + 0.4 * dq,
-                                model.jnt_range[:7, 0], model.jnt_range[:7, 1])
+        data.qpos[:7] = np.clip(data.qpos[:7] + 0.4 * dq, lo, hi)
     q_sol = data.qpos[:7].copy()
+
+    # 用最终关节角再算一次残差，判断这次求解算不算收敛
+    data.qpos[:7] = q_sol
+    mujoco.mj_kinematics(model, data)
+    ep_m = float(np.linalg.norm(target - pinch(model, data)))
+    R_end = data.xmat[model.body("hand").id].reshape(3, 3)
+    Re = R_des @ R_end.T
+    er_m = float(np.linalg.norm(0.5 * np.array([Re[2, 1] - Re[1, 2],
+                                                Re[0, 2] - Re[2, 0],
+                                                Re[1, 0] - Re[0, 1]])))
+    ok = ep_m < 6e-4 and er_m < 6e-3
+
     data.qpos[:7] = q_keep
     mujoco.mj_kinematics(model, data)
+    return q_sol, ok, ep_m, er_m
+
+
+def solve_ik(model, data, target, R_des=None, iters=300, lam=0.02):
+    """数值 IK（位置+姿态 6 维阻尼最小二乘）
+    只负责算出 7 个关节的目标角，算完把 data.qpos 还原，不改物理状态。
+    R_des 缺省用模块级 R_DES（指尖垂直向下、两指沿 y 开合）；给矩阵则按该姿态抓。
+    """
+    q_sol, _ok, _ep, _er = _ik_solve(model, data, target, R_des, None, iters, lam)
     return q_sol
+
+
+# ---------- 大范围移动的关节空间规划 ----------
+# 为什么要有这一层：
+#   远端两个桌角在机械臂身后（x<0），从桌面中间搬过去时路径会贴着底座绕过去。
+#   以前的「大范围移动」是每一帧都用上一帧关节角当种子做一次局部 IK —— 在这种路线上
+#   经常卡在关节限位/奇异位：姿态误差能到 90° 以上、关节指令一帧跳好几弧度，
+#   手里夹着的方块就会被甩脱，或者下降时夹爪歪着/偏着去夹（看起来像"没抓在方块中心"）。
+# 现在「伸向方块上方」「平移搬运」这两段大范围移动改成：
+#   1) 规划：多组种子求 IK，过滤贴死限位的解；再用紧接着的那段垂直下降/放置试跑一遍
+#      （能连续跟踪才算数），还要求关节插值路径上捏合点不能太低；
+#   2) 执行：直接在关节空间从当前关节角平滑插到规划解 —— 不再逐帧 IK，彻底没有跳变。
+# 垂直下降/抬起/放置这些短直线段仍保留逐帧 IK 跟踪笛卡尔直线（贴得准）。
+GRASP_CLEAR_Z = 0.10     # 关节空间移动时捏合点离桌面最低多少米（手里方块底面≥7.6cm，离桌面方块顶还有余量）
+LOW_APPROACH_Z = 0.12    # 常规高空预位下不去时的备用预位高度（捏合点绝对 z，仍比桌面方块顶高 7.6cm）
+IK_LIMIT_MARGIN = 0.01   # 规划解离关节限位至少留 0.01 rad，避免贴着限位导致后面走不动
+TRACK_MAX_STEP = 0.15    # 试跑跟踪时单帧允许的最大关节变化（rad）
+JMOVE_MAX_SPEED = 1.5    # 关节空间移动时单个关节的峰值速度上限（rad/s）；变化大时自动拉长时长
+MOVE_MAX_STEP = 0.35     # 逐帧 IK 兜底/直线段每帧允许的最大关节指令变化（rad），防奇异跳变甩飞方块
+
+
+def _hand_pose(model, data, q):
+    """给定 7 个关节角，返回 (捏合点世界坐标, 手掌姿态矩阵)；算完把 data.qpos 还原。"""
+    q_keep = data.qpos[:7].copy()
+    data.qpos[:7] = np.asarray(q, float).reshape(7)
+    mujoco.mj_kinematics(model, data)
+    p = np.asarray(pinch(model, data), float).copy()
+    R = np.asarray(data.xmat[model.body("hand").id].reshape(3, 3), float).copy()
+    data.qpos[:7] = q_keep
+    mujoco.mj_kinematics(model, data)
+    return p, R
+
+
+def _angle_wrap(a):
+    """把角度折到 (-pi, pi]。"""
+    return (float(a) + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def _motion_seeds(model, data, q_cur, target_pos):
+    """大范围移动的 3 个基础种子：当前姿态；把腰转向目标方位；腰转 + 手腕反着转
+    （手臂整体转到目标方位时，手腕反转让手掌 yaw 尽量不变）。"""
+    q_cur = np.asarray(q_cur, float).reshape(7)
+    target_pos = np.asarray(target_pos, float).reshape(3)
+    p_cur, _ = _hand_pose(model, data, q_cur)
+    dth = _angle_wrap(np.arctan2(target_pos[1], target_pos[0])
+                      - np.arctan2(p_cur[1], p_cur[0]))
+    waist = q_cur.copy()
+    waist[0] += dth
+    waist_yaw = q_cur.copy()
+    waist_yaw[0] += dth
+    waist_yaw[6] -= dth
+    return [q_cur, waist, waist_yaw]
+
+
+def _ik_candidates(model, data, target_pos, R_des, q_cur, n_random=12, keep=8):
+    """多组种子求 IK，返回一串已收敛且不贴关节限位的解（按离 q_cur 的关节距离从近到远）。"""
+    lo, hi = model.jnt_range[:7, 0], model.jnt_range[:7, 1]
+    rng = np.random.default_rng(20260101)   # 固定种子：同样场景每次规划结果一致，便于复现
+    bases = _motion_seeds(model, data, q_cur, target_pos)
+    seeds = list(bases)
+    for sig in (0.3, 0.8):
+        for b in bases:
+            seeds.append(b + rng.normal(0.0, sig, 7))
+    for _ in range(n_random):
+        seeds.append(rng.uniform(lo, hi))
+    out = []
+    for q0 in seeds:
+        q, ok, _ep, _er = _ik_solve(model, data, target_pos, R_des, q_start=q0, iters=200)
+        if not ok:
+            continue
+        if float(np.min(np.minimum(q - lo, hi - q))) < IK_LIMIT_MARGIN:
+            continue
+        if any(float(np.linalg.norm(q - x)) < 0.25 for x in out):
+            continue
+        out.append(q)
+    q_cur = np.asarray(q_cur, float).reshape(7)
+    out.sort(key=lambda q: float(np.linalg.norm(q - q_cur)))
+    return out[:keep]
+
+
+def _joint_path_min_z(model, data, q_from, q_to, n=24):
+    """两个关节角之间做关节插值时，捏合点最低会到多少米。"""
+    q_from = np.asarray(q_from, float).reshape(7)
+    q_to = np.asarray(q_to, float).reshape(7)
+    zs = []
+    for i in range(1, n):
+        s = 0.5 - 0.5 * math.cos(math.pi * i / n)
+        p, _ = _hand_pose(model, data, q_from + s * (q_to - q_from))
+        zs.append(float(p[2]))
+    if not zs:
+        zs = [float(_hand_pose(model, data, q_to)[0][2])]
+    return min(zs)
+
+
+def _track_ok(model, data, q_start, target_pos, R_goal, n=50, max_step=TRACK_MAX_STEP):
+    """试跑一段「直线 + 姿态插值 + 逐帧局部 IK」的移动：从 q_start 出发能不能连续跟下来。
+    用来验证规划出来的解后面接着的垂直下降/放置不会卡住或跳变。"""
+    q = np.asarray(q_start, float).reshape(7).copy()
+    p0, R0 = _hand_pose(model, data, q)
+    target_pos = np.asarray(target_pos, float).reshape(3)
+    R_goal = np.asarray(R_goal, float).reshape(3, 3)
+    for i in range(1, n + 1):
+        s = 0.5 - 0.5 * math.cos(math.pi * i / n)
+        q2, ok, _ep, _er = _ik_solve(model, data, p0 + s * (target_pos - p0),
+                                     grasp_pose.slerp_rotation(R0, R_goal, s), q_start=q)
+        if not ok or float(np.max(np.abs(q2 - q))) > max_step:
+            return False
+        q = q2
+    return True
+
+
+def plan_joint_move(model, data, q_cur, target_pos, R_des, follow_pos=None, follow_R=None):
+    """规划一次大范围移动，返回目标关节角 q_goal（找不到合适解返回 None）。
+
+    target_pos/R_des：这次移动要到的位姿（捏合点 + 手掌姿态）
+    follow_pos/follow_R：紧接着要做的直线移动（垂直下降 / 下降放置）；给了就要求
+                         从候选解出发能连续跟踪过去。
+    依次优先：跟随试跑通过且路径高度够 > 只过跟随试跑 > 只高度够 > 都不满足；
+    同类里先选路径最低点别太低的、再选离当前关节角最近的。
+    常规预位下不去（跟随试跑失败）而目标又高于 LOW_APPROACH_Z 时，自动改用低空预位再规划一次。
+    """
+    target_pos = np.asarray(target_pos, float).reshape(3)
+    R_des = np.asarray(R_des, float).reshape(3, 3)
+    follow_R = R_des if follow_R is None else np.asarray(follow_R, float).reshape(3, 3)
+    q_cur = np.asarray(q_cur, float).reshape(7)
+
+    def once(tp):
+        best = None
+        for q in _ik_candidates(model, data, tp, R_des, q_cur):
+            zmin = _joint_path_min_z(model, data, q_cur, q)
+            z_ok = zmin >= GRASP_CLEAR_Z
+            f_ok = True if follow_pos is None else _track_ok(model, data, q, follow_pos, follow_R)
+            d = float(np.linalg.norm(q - q_cur))
+            if z_ok and f_ok:
+                return ((0.0, 0.0, d), q)  # 按距离排序的，第一个都通过就是最近的好解
+            # 都同类别时：越贴近高度下限（路径越低）越差，其次才看关节距离
+            score = (0.0 if f_ok else 1.0, max(0.0, GRASP_CLEAR_Z - zmin), d)
+            if best is None or score < best[0]:
+                best = (score, q)
+        return best
+
+    best = once(target_pos)
+    # 一些靠近底座的落点（水平距离 < ~0.25m）在常规高空预位 z≈0.22 处几乎折叠到肘部限位，
+    # 从那里垂直下降到放下的高度会穿过关节限位造成的「走不通区」（试跑必失败）。
+    # 这种情况改把预位放低到 LOW_APPROACH_Z：低处的 IK 解友好、垂直下降能连续跟下来，
+    # 且 0.12m 时手中方块底面仍比桌面方块顶面（0.044）高约 5cm。
+    # 只跟着下降目标（follow_pos）才需要这么试。
+    if follow_pos is not None and target_pos[2] > LOW_APPROACH_Z + 0.01:
+        if best is None or best[0][0] != 0.0 or best[0][1] > 0.0:
+            low_pos = target_pos.copy()
+            low_pos[2] = LOW_APPROACH_Z
+            best_low = once(low_pos)
+            if best_low is not None and best_low[0][0] == 0.0 and best_low[0][1] == 0.0:
+                print("      [规划] 常规预位 z=%.2f 下不去，改用低空预位 z=%.2f m"
+                      % (target_pos[2], LOW_APPROACH_Z))
+                return best_low[1]
+    return None if best is None else best[1]
+
+
+def _limit_joint_step(q_new, q_prev, max_step=MOVE_MAX_STEP):
+    """限制一帧内关节指令的变化量，防止逐帧 IK 在奇异位/限位附近突然跳到另一支解
+    （单帧几弧度的指令会让机械臂猛甩、手里方块被甩脱）。返回 (q_out, 是否触发限幅)。"""
+    q_new = np.asarray(q_new, float).reshape(7)
+    q_prev = np.asarray(q_prev, float).reshape(7)
+    dq = q_new - q_prev
+    if float(np.max(np.abs(dq))) <= max_step:
+        return q_new, False
+    return q_prev + np.clip(dq, -max_step, max_step), True
 
 
 def reset_pose(model, data):
@@ -205,9 +394,12 @@ def reset_pose(model, data):
 
 # ---------- 动作序列 ----------
 # 每个阶段：(名字, 时长(秒), 动作类型, 动作参数)
-#   move : 捏合中心从阶段起点平滑移到参数给的绝对坐标
+#   move : 捏合中心从阶段起点平滑移到参数给的绝对坐标（逐帧 IK 跟踪笛卡尔直线）
 #          参数可以是 (x,y,z)（姿态沿用默认垂直向下），
 #          或 ((x,y,z), R_des)（同时规定末端姿态，6-DoF）。
+#   jmove: 大范围移动 —— 先规划目标关节角（多解挑选 + 试跑下一段直线），
+#          再在关节空间从当前关节角平滑插值过去（不逐帧 IK，不会跳变）
+#          参数同 move；阶段开始时会看紧随其后的 move 阶段作为「跟随试跑」的目标。
 #   grip : 夹爪控制量从阶段起点平滑变到参数值（255=张开，0=合拢）
 #   hold : 保持不动
 # grasps：可选，{颜色: (pos, R_des)} 的抓取位姿表（来自 3D 检测 + grasp_pose）。
@@ -232,13 +424,13 @@ def make_phases(tasks, grasps=None):
         pre = center + np.array([0.0, 0.0, SAFE_H])
         start = len(phases)
         phases += [
-            ("伸向 %s 上方（高空转向）" % color, 1.8, "move", (pre, R_pick)),
+            ("伸向 %s 上方（高空转向）" % color, 1.8, "jmove", (pre, R_pick)),
             ("垂直下降", 1.4, "move", (pick_pt, R_pick)),
             ("合爪", 0.7, "grip", 0.0),
             ("夹稳", 0.5, "hold", None),
             ("检查是否夹住", 0.05, "check", 0.008),
             ("抬起", 1.4, "move", (center + np.array([0.0, 0.0, SAFE_H]), R_pick)),
-            ("平移搬运", 1.8, "move", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
+            ("平移搬运", 1.8, "jmove", (drop + np.array([0.0, 0.0, SAFE_H]), R_DES)),
             # 落点 drop 表示「方块中心应到的位置」；松爪时捏合中心 = drop + GRASP_DZ
             # （方块中心比捏合中心低 GRASP_DZ）。旧版这里没加 GRASP_DZ，捏合中心直接
             # 降到 0.022 会把手里方块往桌面里压 8mm，被桌面顶回去时容易滑脱。
@@ -328,6 +520,10 @@ def run_loop(model, data, viewer, stop_at_end=False):
     p0 = pinch(model, data).copy()
     g0 = float(data.ctrl[7])
     R0 = data.xmat[model.body("hand").id].reshape(3, 3).copy()   # 本阶段起点的夹爪姿态
+    jm_q0 = None                    # jmove 阶段：起点关节角 / 规划出来的目标关节角 / 实际用时
+    jm_goal = None
+    jm_dur = None
+    clamp_warned = False            # 本阶段是否已经提示过「逐帧 IK 跳变被限幅」
     entering = True
     failed = False                                               # 连续抓空提前中止
     watch = _make_watch(model, data)                             # 可选：擦碰监测
@@ -344,19 +540,25 @@ def run_loop(model, data, viewer, stop_at_end=False):
             p0 = pinch(model, data).copy()
             g0 = float(data.ctrl[7])
             entering = True
+            jm_q0 = jm_goal = jm_dur = None
+            clamp_warned = False
             set_status(state="running", stage=PHASES[0][0], progress=0.0,
                        message="已点 Reset，从头重演")
 
         for _ in range(n_steps):
             name, dur, kind, arg = PHASES[phase_i]
+            # jmove 阶段规划后可能按 JMOVE_MAX_SPEED 限速拉长时长
+            dur_eff = jm_dur if (kind == "jmove" and jm_dur is not None) else dur
 
             # 本阶段做完了 -> 进入下一阶段，记下新起点
-            if data.time - t_start >= dur and phase_i < len(PHASES) - 1:
+            if data.time - t_start >= dur_eff and phase_i < len(PHASES) - 1:
                 phase_i += 1
                 t_start = data.time
                 p0 = pinch(model, data).copy()
                 g0 = float(data.ctrl[7])
                 entering = True
+                jm_q0 = jm_goal = jm_dur = None
+                clamp_warned = False
                 report_phase(phase_i)          # 告诉网页：现在走到哪个阶段了
                 continue
 
@@ -366,6 +568,7 @@ def run_loop(model, data, viewer, stop_at_end=False):
                 R0 = data.xmat[model.body("hand").id].reshape(3, 3).copy()
                 print("[%5.2fs] %s" % (data.time, name))
                 entering = False
+                clamp_warned = False
 
                 # 检查阶段：进入时读一次手指实际开口，判断夹没夹到东西
                 if kind == "check":
@@ -382,6 +585,7 @@ def run_loop(model, data, viewer, stop_at_end=False):
                         p0 = pinch(model, data).copy()
                         g0 = float(data.ctrl[7])
                         entering = True
+                        jm_q0 = jm_goal = jm_dur = None
                         report_phase(phase_i)
                         set_status(message="抓空了，正在重试 %d/%d" % (retries, MAX_RETRY))
                         continue
@@ -393,21 +597,67 @@ def run_loop(model, data, viewer, stop_at_end=False):
                         p0 = pinch(model, data).copy()
                         g0 = float(data.ctrl[7])
                         entering = True
+                        jm_q0 = jm_goal = jm_dur = None
                         set_status(state="stopped", stage="已停止",
                                    progress=1.0,
                                    message="连续抓空 %d 次，已停下来" % MAX_RETRY)
                         continue
 
+                # 大范围移动阶段：先规划目标关节角，再在关节空间平滑插值过去。
+                # 下一阶段如果是直线移动（垂直下降 / 下降放置），规划时要求从候选解能试跑通过。
+                if kind == "jmove":
+                    target_pos, R_t = _split_move_arg(arg)
+                    follow_pos, follow_R = None, None
+                    if phase_i + 1 < len(PHASES) and PHASES[phase_i + 1][2] == "move":
+                        follow_pos, follow_R = _split_move_arg(PHASES[phase_i + 1][3])
+                    q_now = np.asarray(data.ctrl[:7], float).copy()
+                    q_goal = plan_joint_move(model, data, q_now, target_pos, R_t,
+                                             follow_pos=follow_pos, follow_R=follow_R)
+                    jm_q0, jm_goal = q_now, q_goal
+                    if q_goal is None:
+                        jm_dur = None
+                        print("      [规划] 没找到合适的关节解，这一段退回逐帧 IK")
+                    else:
+                        dq_max = float(np.max(np.abs(q_goal - q_now)))
+                        # 余弦插值峰值速度 = Δq * π/(2*时长)；关节变化大时把时长拉长到限速以内
+                        need = dq_max * (0.5 * math.pi) / JMOVE_MAX_SPEED
+                        jm_dur = max(dur, need)
+                        print("      [规划] 关节空间移动：最大关节变化 %.2f rad，用时 %.1f s，路径最低捏合高度 %.2f m"
+                              % (dq_max, jm_dur,
+                                 _joint_path_min_z(model, data, q_now, q_goal)))
 
-            s = min(max((data.time - t_start) / dur, 0.0), 1.0)
+
+            s = min(max((data.time - t_start) / dur_eff, 0.0), 1.0)
             s = 0.5 - 0.5 * np.cos(np.pi * s)       # 余弦曲线：起停都柔和
 
-            if kind == "move":
+            if kind == "jmove":
+                if jm_goal is not None:
+                    # 关节空间平滑插值：起点/终点都是规划好的、能连续接上下一段直线的姿态
+                    data.ctrl[:7] = jm_q0 + s * (jm_goal - jm_q0)
+                else:
+                    # 规划失败兜底：沿用原来的逐帧 IK 跟踪
+                    target_pos, R_des = _split_move_arg(arg)
+                    target = p0 + s * (target_pos - p0)
+                    R_cur = grasp_pose.slerp_rotation(R0, R_des, s)
+                    q_out, clamped = _limit_joint_step(solve_ik(model, data, target, R_des=R_cur),
+                                                       data.ctrl[:7])
+                    if clamped and not clamp_warned:
+                        clamp_warned = True
+                        print("      [保护] 逐帧 IK 解跳变超过 %.2f rad，已限幅（阶段：%s）"
+                              % (MOVE_MAX_STEP, name))
+                    data.ctrl[:7] = q_out
+            elif kind == "move":
                 target_pos, R_des = _split_move_arg(arg)
                 target = p0 + s * (target_pos - p0)
                 # 位置和姿态同步平滑过渡：s=0 是起点姿态 R0，s=1 是目标姿态 R_des
                 R_cur = grasp_pose.slerp_rotation(R0, R_des, s)
-                data.ctrl[:7] = solve_ik(model, data, target, R_des=R_cur)
+                q_out, clamped = _limit_joint_step(solve_ik(model, data, target, R_des=R_cur),
+                                                   data.ctrl[:7])
+                if clamped and not clamp_warned:
+                    clamp_warned = True
+                    print("      [保护] 逐帧 IK 解跳变超过 %.2f rad，已限幅（阶段：%s）"
+                          % (MOVE_MAX_STEP, name))
+                data.ctrl[:7] = q_out
             elif kind == "grip":
                 data.ctrl[7] = g0 + s * (float(arg) - g0)
 
