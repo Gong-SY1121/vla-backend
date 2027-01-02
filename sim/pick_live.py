@@ -232,6 +232,30 @@ IK_LIMIT_MARGIN = 0.01   # 规划解离关节限位至少留 0.01 rad，避免�
 TRACK_MAX_STEP = 0.15    # 试跑跟踪时单帧允许的最大关节变化（rad）
 JMOVE_MAX_SPEED = 1.5    # 关节空间移动时单个关节的峰值速度上限（rad/s）；变化大时自动拉长时长
 MOVE_MAX_STEP = 0.35     # 逐帧 IK 兜底/直线段每帧允许的最大关节指令变化（rad），防奇异跳变甩飞方块
+DROP_DZ_TOL = 0.020      # 夹着方块时，方块中心比「捏合点 - GRASP_DZ」低超过这么多米 -> 判为从夹爪滑落
+DROP_XY_TOL = 0.035      # 方块中心水平偏离捏合点超过这么多米 -> 判为脱手
+
+# 搬运阶段里要监视「方块还在不在夹爪里」的阶段名
+DROP_WATCH_PHASES = ("抬起", "平移搬运", "下降放置")
+
+
+def _cube_drop_check(model, data, color, pinch_p):
+    """对比被夹方块的实际位置和捏合点，判断它是否已经从夹爪滑落/脱手。
+
+    返回 (是否掉落, 方块 z, 垂直差 dz, 水平差 dxy)：
+      - 正常夹着搬运时方块中心就在捏合点正下方 GRASP_DZ（2mm），dz ≈ 2mm、dxy ≈ 0；
+      - 方块滑落到桌上时 dz 会拉大到十几厘米；被甩到旁边时 dxy 变大。
+    找不到 cube_<颜色> body（mock 或旧场景）时恒返回不掉落，不影响原流程。"""
+    try:
+        bid = int(model.body("cube_" + str(color)).id)
+        cp = np.asarray(data.xpos[bid], float).reshape(3).copy()
+    except Exception:
+        return False, 0.0, 0.0, 0.0
+    pp = np.asarray(pinch_p, float).reshape(3)
+    dz = float(pp[2] - cp[2])
+    dxy = float(np.hypot(pp[0] - cp[0], pp[1] - cp[1]))
+    dropped = (dz > GRASP_DZ + DROP_DZ_TOL) or (dxy > DROP_XY_TOL)
+    return dropped, float(cp[2]), dz, dxy
 
 
 def _hand_pose(model, data, q):
@@ -527,6 +551,8 @@ def run_loop(model, data, viewer, stop_at_end=False):
     entering = True
     failed = False                                               # 连续抓空提前中止
     watch = _make_watch(model, data)                             # 可选：擦碰监测
+    cur_color = None                # 当前任务要抓的方块颜色（从「伸向 X 上方」阶段名里取）
+    drop_warned = False             # 本任务是否已经提示过「方块从夹爪滑落」
 
     while viewer.is_running():
         frame_begin = time.perf_counter()
@@ -542,6 +568,7 @@ def run_loop(model, data, viewer, stop_at_end=False):
             entering = True
             jm_q0 = jm_goal = jm_dur = None
             clamp_warned = False
+            cur_color, drop_warned = None, False
             set_status(state="running", stage=PHASES[0][0], progress=0.0,
                        message="已点 Reset，从头重演")
 
@@ -569,6 +596,14 @@ def run_loop(model, data, viewer, stop_at_end=False):
                 print("[%5.2fs] %s" % (data.time, name))
                 entering = False
                 clamp_warned = False
+
+                # 从「伸向 <颜色> 上方（高空转向）」阶段名里记下本任务要搬哪块方块；
+                # 进入下一块时重置掉落提示，后面「抬起 / 平移搬运 / 下降放置」会盯着它还在不在夹爪里。
+                if name.startswith("伸向 ") and len(name.split()) > 1:
+                    cur_color = name.split()[1]
+                    drop_warned = False
+                elif name.startswith("准备") or name.startswith("结束"):
+                    cur_color, drop_warned = None, False
 
                 # 检查阶段：进入时读一次手指实际开口，判断夹没夹到东西
                 if kind == "check":
@@ -662,6 +697,18 @@ def run_loop(model, data, viewer, stop_at_end=False):
                 data.ctrl[7] = g0 + s * (float(arg) - g0)
 
             mujoco.mj_step(model, data)
+
+            # 夹着方块搬运时，盯着被夹方块还在不在捏合点正下方：一旦滑落/被甩脱立刻报出
+            # 掉在哪个阶段、方块掉到多高、偏了多远，方便定位是夹取、抬起还是搬运出的问题。
+            if cur_color and not drop_warned and name in DROP_WATCH_PHASES:
+                pp = pinch(model, data)
+                dropped, cz, dz, dxy = _cube_drop_check(model, data, cur_color, pp)
+                if dropped:
+                    drop_warned = True
+                    print("      [掉落] %s 方块在阶段「%s」从夹爪滑落：方块 z=%.3f m，"
+                          "捏合点 z=%.3f m，垂直差 %.0f mm，水平差 %.0f mm，指尖开口 %.1f mm"
+                          % (cur_color, name, cz, pp[2], dz * 1000.0, dxy * 1000.0,
+                             float(data.qpos[7]) * 1000.0))
 
         if watch is not None:
             watch.observe(PHASES[phase_i][0], phase_i, data)
